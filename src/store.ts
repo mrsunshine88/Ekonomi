@@ -114,6 +114,11 @@ interface StoreState {
   closeAuthModal: () => void;
 }
 
+// Generations- och timervakt så att pågående initCloud/loadYear/realtime-anrop för en
+// tidigare användare aldrig kan skriva över lokal data efter utloggning eller användarbyte.
+let cloudSessionGeneration = 0;
+let cloudRealtimeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
 export const useStore = create<StoreState>((set, get) => ({
   state: DEFAULT_STATE,
   isCloudLoaded: false,
@@ -130,6 +135,11 @@ export const useStore = create<StoreState>((set, get) => ({
   closeAuthModal: () => set({ isAuthModalOpen: false }),
 
   cleanup: () => {
+    cloudSessionGeneration += 1;
+    if (cloudRealtimeDebounceTimer !== null) {
+      clearTimeout(cloudRealtimeDebounceTimer);
+      cloudRealtimeDebounceTimer = null;
+    }
     const { channel } = get();
     if (channel) {
       supabase.removeChannel(channel);
@@ -147,14 +157,34 @@ export const useStore = create<StoreState>((set, get) => ({
       get().cleanup();
       return;
     }
+
+    cloudSessionGeneration += 1;
+    const myGeneration = cloudSessionGeneration;
+    if (cloudRealtimeDebounceTimer !== null) {
+      clearTimeout(cloudRealtimeDebounceTimer);
+      cloudRealtimeDebounceTimer = null;
+    }
+
+    const isCurrentCloudSession = () =>
+      cloudSessionGeneration === myGeneration &&
+      get().householdId === householdId &&
+      get().userId === userId &&
+      !get().isDemoMode;
+
     set({ householdId, userId });
 
     const loadCloud = async () => {
+      if (!isCurrentCloudSession()) return;
+
       const { data: accCheck } = await supabase.from('accounts').select('id').eq('household_id', householdId).limit(1);
+      if (!isCurrentCloudSession()) return;
+
       if (!accCheck || accCheck.length === 0) {
         const { data: hh } = await supabase.from('households').select('state_json').eq('id', householdId).single();
+        if (!isCurrentCloudSession()) return;
         if (hh && hh.state_json && Object.keys(hh.state_json).length > 0) {
           await runRelationalMigration(householdId, userId);
+          if (!isCurrentCloudSession()) return;
         }
       }
 
@@ -294,15 +324,20 @@ export const useStore = create<StoreState>((set, get) => ({
         });
       }
 
+      if (!isCurrentCloudSession()) return;
       set({ state: newState, isCloudLoaded: true });
     };
 
     loadCloud();
 
-    let debounceTimer: ReturnType<typeof setTimeout>;
     const handleRealtimeUpdate = () => {
-      clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => {
+      if (!isCurrentCloudSession()) return;
+      if (cloudRealtimeDebounceTimer !== null) {
+        clearTimeout(cloudRealtimeDebounceTimer);
+      }
+      cloudRealtimeDebounceTimer = setTimeout(() => {
+        cloudRealtimeDebounceTimer = null;
+        if (!isCurrentCloudSession()) return;
         loadCloud();
       }, 500);
     };
@@ -310,7 +345,7 @@ export const useStore = create<StoreState>((set, get) => ({
     const oldChannel = get().channel;
     if (oldChannel) supabase.removeChannel(oldChannel);
 
-    const channel = supabase.channel(`household_${householdId}`)
+    const channel = supabase.channel(`household_${householdId}_${myGeneration}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'accounts', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'bills', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'month_bill_amounts', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
@@ -330,8 +365,9 @@ export const useStore = create<StoreState>((set, get) => ({
 
   loadYear: async (year: string) => {
     if (get().isDemoMode) return;
-    const { householdId, state } = get();
-    if (!householdId) return;
+    const { householdId, userId } = get();
+    if (!householdId || !userId) return;
+    const myGeneration = cloudSessionGeneration;
 
     const start = `${year}-01`;
     const end = `${year}-12`;
@@ -352,7 +388,17 @@ export const useStore = create<StoreState>((set, get) => ({
       supabase.from('private_month_anomalies').select('*').eq('household_id', householdId).gte('month_id', start).lte('month_id', end)
     ]);
 
-    const newState = { ...state, months: { ...state.months }, privateMonths: { ...state.privateMonths } };
+    if (
+      cloudSessionGeneration !== myGeneration ||
+      get().householdId !== householdId ||
+      get().userId !== userId ||
+      get().isDemoMode
+    ) {
+      return;
+    }
+
+    const latestState = get().state;
+    const newState = { ...latestState, months: { ...latestState.months }, privateMonths: { ...latestState.privateMonths } };
 
     if (monthBillAmounts) {
       monthBillAmounts.forEach(mba => {

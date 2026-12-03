@@ -28,7 +28,8 @@ import DemoBanner from './components/DemoBanner';
 import { trackFunnelEvent } from './hooks/useFunnelTracker';
 
 function App() {
-  const { user, householdId, setupStatus, loading, isRecoveringPassword, isAdmin, isChatAgent, tosAccepted, isNewlyConfirmed, setIsNewlyConfirmed, profileLoaded } = useAuth();
+  const { user, householdId, setupStatus, loading, authStatus, profileError, isRetryingProfile, retryAuthBootstrap, isRecoveringPassword, isAdmin, isChatAgent, tosAccepted, isNewlyConfirmed, setIsNewlyConfirmed, profileLoaded } = useAuth();
+  const [dismissedAuthTimeout, setDismissedAuthTimeout] = useState(false);
   const initCloud = useStore(s => s.initCloud);
   const state = useStore(s => s.state);
   const isDemoMode = useStore(s => s.isDemoMode);
@@ -85,22 +86,29 @@ function App() {
 
   // Återställ vy när man byter användare, men ignorera den första uppstarten
   const authInitializedRef = useRef(false);
+  const lastUserIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (loading) return; // Vänta tills AuthContext är helt färdigladdad
+    if (loading || authStatus !== 'ready') return; // Vänta tills AuthContext är helt färdigladdad
     
+    const nextUserId = user?.id ?? null;
     if (!authInitializedRef.current) {
       authInitializedRef.current = true;
+      lastUserIdRef.current = nextUserId;
       return; // Vid första laddningen (efter auth), behåll nuvarande vy
     }
     
-    // Om användaren faktiskt loggar in/ut EFTER första laddningen, gå till start
-    setCurrentView('start');
-  }, [user?.id, loading]);
+    if (lastUserIdRef.current !== nextUserId) {
+      lastUserIdRef.current = nextUserId;
+      // Om användaren faktiskt loggar in/ut/byter konto EFTER första laddningen, gå till start
+      setCurrentView('start');
+    }
+  }, [user?.id, loading, authStatus]);
   
   useEffect(() => {
-    if (loading) return; // Vänta på AuthContext
+    if (loading || authStatus !== 'ready') return; // Vänta tills Supabase Auth är helt initierad
+    if (user && !profileLoaded) return; // Starta aldrig initCloud förrän aktuell användares profil har laddats
     initCloud(householdId, user?.id || null);
-  }, [householdId, user?.id, initCloud, loading]);
+  }, [householdId, user?.id, initCloud, loading, authStatus, profileLoaded, user]);
 
   // Visitor Tracking
   useEffect(() => {
@@ -123,8 +131,8 @@ function App() {
 
   // ─── Supabase Realtime Presence ─────────────────────────────────────────
   useEffect(() => {
-    // 🔒 MILITÄR SÄKERHET: Endast inloggade användare ansluter till Realtime
-    if (isDemoMode || !user) return;
+    // 🔒 MILITÄR SÄKERHET: Endast inloggade användare med färdig auth ansluter till Realtime
+    if (isDemoMode || !user || authStatus !== 'ready') return;
 
     let presenceSessionId = sessionStorage.getItem('presence_session_id');
     if (!presenceSessionId) {
@@ -164,12 +172,12 @@ function App() {
       useStore.setState({ presenceSessions: [] });
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDemoMode, user?.id, isAdmin]);
+  }, [isDemoMode, user?.id, isAdmin, authStatus]);
 
   // Uppdatera presence-sida när vyn ändras
   useEffect(() => {
     // 🔒 MILITÄR SÄKERHET: Endast inloggade användare
-    if (isDemoMode || !user) return;
+    if (isDemoMode || !user || authStatus !== 'ready') return;
     const channel = supabase.getChannels().find(c => c.topic === 'realtime:live-presence');
     if (channel && channel.state === 'joined') {
       const VIEW_LABELS: Record<string, string> = {
@@ -186,7 +194,7 @@ function App() {
         page_entered_at: new Date().toISOString(),
       });
     }
-  }, [currentView, isDemoMode, user, isAdmin]);
+  }, [currentView, isDemoMode, user, isAdmin, authStatus]);
   // ────────────────────────────────────────────────────────────────────────
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -233,6 +241,46 @@ function App() {
 
   if (loading) return <div style={{ color: 'white', padding: '2rem', textAlign: 'center' }}>Laddar...</div>;
 
+  // 0. HARD GATE: Auth-initieringen tog för lång tid (oavsett om user redan finns i state)
+  if (authStatus === 'timed_out' && !isDemoMode && !(dismissedAuthTimeout && !user)) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem', background: 'var(--bg-color)' }}>
+        <div style={{ maxWidth: '420px', width: '100%', padding: '2rem', borderRadius: '16px', background: 'var(--card-bg, rgba(15, 23, 42, 0.9))', border: '1px solid var(--border-color, rgba(255,255,255,0.1))', textAlign: 'center', color: 'var(--text-primary, #fff)' }}>
+          <h2 style={{ marginTop: 0, marginBottom: '0.75rem', fontSize: '1.25rem' }}>Anslutningen tog för lång tid</h2>
+          <p style={{ color: 'var(--text-secondary)', marginBottom: '1.5rem', lineHeight: 1.5 }}>
+            Vi kunde inte verifiera din inloggning just nu. Kontrollera din internetuppkoppling och försök igen.
+          </p>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              style={{ padding: '0.75rem 1.25rem', borderRadius: '10px', border: 'none', background: 'var(--accent-gradient, #6366f1)', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
+            >
+              Ladda om sidan
+            </button>
+            {!user ? (
+              <button
+                type="button"
+                onClick={() => setDismissedAuthTimeout(true)}
+                style={{ padding: '0.7rem 1.25rem', borderRadius: '10px', border: '1px solid var(--border-color, rgba(255,255,255,0.15))', background: 'transparent', color: 'var(--text-secondary, #cbd5e1)', cursor: 'pointer' }}
+              >
+                Fortsätt till inloggning
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => supabase.auth.signOut()}
+                style={{ padding: '0.7rem 1.25rem', borderRadius: '10px', border: '1px solid var(--border-color, rgba(255,255,255,0.15))', background: 'transparent', color: '#f43f5e', cursor: 'pointer' }}
+              >
+                Logga ut
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (isRecoveringPassword) {
     return <UpdatePassword />;
   }
@@ -257,6 +305,35 @@ function App() {
 
   // 2. HARD GATE: TOS & Privacy Policy
   if (!profileLoaded && !isDemoMode && user) {
+    if (profileError || isRetryingProfile) {
+      return (
+        <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem', background: 'var(--bg-color)' }}>
+          <div style={{ maxWidth: '420px', width: '100%', padding: '2rem', borderRadius: '16px', background: 'var(--card-bg, rgba(15, 23, 42, 0.9))', border: '1px solid var(--border-color, rgba(255,255,255,0.1))', textAlign: 'center', color: 'var(--text-primary, #fff)' }}>
+            <h2 style={{ marginTop: 0, marginBottom: '0.75rem', fontSize: '1.25rem' }}>Kunde inte ladda profil</h2>
+            <p style={{ color: 'var(--text-secondary)', marginBottom: '1.5rem', lineHeight: 1.5 }}>
+              {profileError || 'Försöker hämta din profil igen...'}
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+              <button
+                type="button"
+                disabled={isRetryingProfile}
+                onClick={retryAuthBootstrap}
+                style={{ padding: '0.75rem 1.25rem', borderRadius: '10px', border: 'none', background: 'var(--accent-gradient, #6366f1)', color: '#fff', fontWeight: 600, cursor: isRetryingProfile ? 'not-allowed' : 'pointer', opacity: isRetryingProfile ? 0.7 : 1 }}
+              >
+                {isRetryingProfile ? 'Försöker igen...' : 'Försök igen'}
+              </button>
+              <button
+                type="button"
+                onClick={() => supabase.auth.signOut()}
+                style={{ padding: '0.7rem 1.25rem', borderRadius: '10px', border: '1px solid var(--border-color, rgba(255,255,255,0.15))', background: 'transparent', color: '#f43f5e', cursor: 'pointer' }}
+              >
+                Logga ut
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
     return (
       <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg-color)' }}>
         <div style={{ color: 'var(--text-secondary)' }}>Laddar profil...</div>
