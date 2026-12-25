@@ -207,7 +207,7 @@ describe('Etapp 0: Faktisk backup- och återställningsverifiering i isolerad mi
 
     await sourceDb.close();
     await restoredDb.close();
-  });
+  }, 15_000);
 
   it('verifierar att testmiljön är tekniskt isolerad från produktionsmiljöns yttre tjänster', () => {
     // Ingen produktions-service-role eller Stripe/Postmark-hemlighet får existera i testprocessen

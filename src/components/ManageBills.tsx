@@ -14,6 +14,7 @@ import { normalizeLearningString } from '../utils/normalization';
 import { trackFunnelEvent } from '../hooks/useFunnelTracker';
 import { getLockedAccountIds, parsePaymentId, TOP_TOTAL_LOCK, TOP_TOTAL_ONLY_ACTION } from '../engine/paymentIds';
 import { isPrivateMonthLockedForUser } from '../engine/snapshots';
+import { normalizeAutoTransfer } from '../engine/rules';
 
 type ManageTab = 'bills' | 'accounts' | 'locks' | 'general' | 'salary';
 
@@ -1811,7 +1812,7 @@ export default function ManageBills({ readOnly }: Props) {
                 <div key={bill.id} className="bill-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <div>
                     <div className="bill-name">
-                      {bill.name} {bill.isLoan && '💳 Lån'} {bill.warnIfZero && '⚠️ Varning'} {bill.isAutoTransfer && <span style={{ color: '#34d399', fontSize: '0.8rem' }}>↩️ Auto-överföring</span>}
+                      {bill.name} {bill.isLoan && '💳 Lån'} {bill.warnIfZero && '⚠️ Varning'} {normalizeAutoTransfer(bill.isAutoTransfer) && <span style={{ color: '#34d399', fontSize: '0.8rem' }}>↩️ Auto-överföring</span>}
                     </div>
                     <div className="bill-meta">{account?.name} • {splitText} • {intervalText}</div>
                   </div>

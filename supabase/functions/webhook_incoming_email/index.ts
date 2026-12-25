@@ -61,6 +61,28 @@ serve(async (req) => {
       throw error ?? new Error('Atomic email ingest returned no session_id')
     }
 
+    // SE-110: Ersätter borttagna on_ticket_assigned_send_push — skicka autentiserad server-till-server
+    // pushnotis om mejlet direkt tilldelades en ledig agent (även om agentens flik är stängd)
+    const cronSecret = (Deno.env.get('CRON_SECRET') ?? '').trim()
+    if (data.status === 'assigned' && data.assigned_to && cronSecret.length > 0) {
+      const appUrl = (Deno.env.get('APP_URL') ?? 'https://smartekonomi.nu').replace(/\/+$/, '')
+      try {
+        await fetch(`${appUrl}/api/send-push`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Internal-Push-Secret': cronSecret,
+          },
+          body: JSON.stringify({
+            action: 'assigned',
+            session_id: data.session_id,
+          }),
+        })
+      } catch (pushErr) {
+        console.error('Best-effort assignment push failed (ticket still saved):', pushErr)
+      }
+    }
+
     return new Response(JSON.stringify({ success: true, session_id: data.session_id }), {
       headers: { 'Content-Type': 'application/json' },
       status: 200,

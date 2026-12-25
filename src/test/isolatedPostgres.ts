@@ -440,3 +440,351 @@ export async function runAsUser<T>(
     throw err;
   }
 }
+
+/**
+ * Kör en SQL-funktion som Supabase service_role (BYPASSRLS) i egen transaktion.
+ */
+export async function runAsServiceRole<T>(
+  db: PGlite,
+  fn: () => Promise<T>
+): Promise<T> {
+  await db.exec('BEGIN');
+  try {
+    await db.exec(`SET LOCAL ROLE service_role`);
+    const result = await fn();
+    await db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    await db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+/**
+ * Produktionstroget schema som speglar live-databasen Ekonomi (PostgreSQL 17.6):
+ * - accounts.id UUID, bills.id UUID, month_bill_amounts.bill_id UUID
+ * - profiles.person_account_id UUID REFERENCES accounts(id) ON DELETE SET NULL
+ * - profiles.email TEXT NOT NULL UNIQUE
+ * - households.state_json JSONB NOT NULL DEFAULT '{}'::jsonb
+ * - system_admins (user_id UUID PRIMARY KEY)
+ * - Exakta CHECK-constraints, FKs, triggers (inkl. on_ticket_assigned_send_push)
+ *   och faktiska live RLS-policynamn före QA-migreringarna 001..008.
+ */
+export const PROD_SCHEMA_SQL = `
+  CREATE TABLE public.households (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    state_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    stripe_status VARCHAR,
+    stripe_customer_id VARCHAR,
+    name VARCHAR
+  );
+
+  CREATE TABLE public.accounts (
+    id UUID PRIMARY KEY,
+    household_id UUID REFERENCES public.households(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    transfer_method TEXT
+  );
+
+  CREATE TABLE public.profiles (
+    id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+    email TEXT NOT NULL UNIQUE,
+    household_id UUID REFERENCES public.households(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    role TEXT DEFAULT 'member',
+    share_private_economy BOOLEAN DEFAULT false,
+    tos_accepted BOOLEAN DEFAULT false,
+    person_account_id UUID REFERENCES public.accounts(id) ON DELETE SET NULL,
+    setup_status TEXT DEFAULT 'new_user',
+    chat_agent BOOLEAN DEFAULT false,
+    handles_chat BOOLEAN DEFAULT true,
+    handles_email BOOLEAN DEFAULT false,
+    prio_chat INTEGER DEFAULT 1,
+    prio_email INTEGER DEFAULT 1,
+    handles_info BOOLEAN DEFAULT false,
+    prio_info INTEGER DEFAULT 1,
+    first_name TEXT,
+    last_name TEXT
+  );
+
+  CREATE TABLE public.system_admins (
+    user_id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+
+  CREATE TABLE public.bills (
+    id UUID PRIMARY KEY,
+    household_id UUID REFERENCES public.households(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    account_id UUID REFERENCES public.accounts(id) ON DELETE CASCADE,
+    split_type TEXT NOT NULL,
+    default_amount NUMERIC NOT NULL,
+    interval TEXT NOT NULL,
+    custom_months INTEGER[],
+    warn_if_zero BOOLEAN,
+    is_loan BOOLEAN,
+    total_debt NUMERIC,
+    is_auto_transfer TEXT,
+    start_month TEXT,
+    is_archived BOOLEAN DEFAULT false,
+    fixed_fee NUMERIC,
+    custom_split JSONB,
+    end_month TEXT
+  );
+
+  CREATE TABLE public.month_bill_amounts (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    household_id UUID REFERENCES public.households(id) ON DELETE CASCADE,
+    month_id TEXT NOT NULL,
+    bill_id UUID REFERENCES public.bills(id) ON DELETE CASCADE,
+    amount NUMERIC NOT NULL,
+    amortization NUMERIC,
+    interest NUMERIC,
+    fee NUMERIC,
+    UNIQUE (household_id, month_id, bill_id)
+  );
+
+  CREATE TABLE public.month_handled_payments (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    household_id UUID REFERENCES public.households(id) ON DELETE CASCADE,
+    month_id TEXT NOT NULL,
+    payment_id TEXT NOT NULL,
+    is_handled BOOLEAN DEFAULT false,
+    UNIQUE (household_id, month_id, payment_id)
+  );
+
+  CREATE TABLE public.private_bills (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    household_id UUID REFERENCES public.households(id) ON DELETE CASCADE,
+    user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    default_amount NUMERIC NOT NULL DEFAULT 0,
+    is_archived BOOLEAN DEFAULT false
+  );
+
+  CREATE TABLE public.private_month_locks (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    household_id UUID REFERENCES public.households(id) ON DELETE CASCADE,
+    user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+    month_id TEXT NOT NULL,
+    is_locked BOOLEAN DEFAULT false,
+    UNIQUE (household_id, user_id, month_id)
+  );
+
+  CREATE TABLE public.household_settings (
+    household_id UUID PRIMARY KEY REFERENCES public.households(id) ON DELETE CASCADE,
+    reminder_day INTEGER CHECK (reminder_day >= 1 AND reminder_day <= 31),
+    enable_management_buttons BOOLEAN DEFAULT true
+  );
+
+  CREATE TABLE public.user_incomes (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    household_id UUID NOT NULL REFERENCES public.households(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    amount NUMERIC NOT NULL,
+    type TEXT NOT NULL CHECK (type IN ('fixed', 'variable')),
+    pay_date DATE,
+    created_at TIMESTAMPTZ DEFAULT now(),
+    updated_at TIMESTAMPTZ DEFAULT now(),
+    include_in_proportional_split BOOLEAN DEFAULT true
+  );
+
+  CREATE TABLE public.push_subscriptions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    subscription JSONB NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT now()
+  );
+
+  CREATE TABLE public.admin_push_subscriptions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    admin_email TEXT NOT NULL,
+    subscription JSONB NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT now()
+  );
+
+  CREATE TABLE public.admin_secrets (
+    key VARCHAR PRIMARY KEY,
+    value VARCHAR NOT NULL
+  );
+
+  CREATE TABLE public.global_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  CREATE TABLE public.funnel_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    session_id TEXT NOT NULL,
+    user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+    event TEXT NOT NULL CHECK (event IN (
+      'page_view', 'demo_start', 'register_start', 'register_complete',
+      'bank_upload_start', 'bank_upload_complete', 'onboarding_complete',
+      'premium_start', 'premium_complete'
+    )),
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+
+  CREATE TABLE public.page_visits (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    session_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    visited_at TIMESTAMPTZ DEFAULT now()
+  );
+
+  CREATE TABLE public.demo_visits (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    session_id TEXT NOT NULL,
+    visited_at TIMESTAMPTZ DEFAULT now()
+  );
+
+  CREATE TABLE public.chat_sessions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID REFERENCES public.profiles(id) ON DELETE CASCADE,
+    status VARCHAR DEFAULT 'waiting',
+    created_at TIMESTAMPTZ DEFAULT now(),
+    updated_at TIMESTAMPTZ DEFAULT now(),
+    visitor_id TEXT,
+    assigned_to UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+    assigned_name TEXT,
+    ticket_type TEXT DEFAULT 'chat',
+    inbound_address TEXT,
+    customer_email TEXT,
+    email_subject TEXT
+  );
+
+  CREATE TABLE public.chat_messages (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    session_id UUID NOT NULL REFERENCES public.chat_sessions(id) ON DELETE CASCADE,
+    sender_type VARCHAR NOT NULL,
+    message TEXT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT now()
+  );
+
+  CREATE TABLE public.agent_sessions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_id UUID UNIQUE REFERENCES public.profiles(id) ON DELETE CASCADE,
+    status TEXT DEFAULT 'offline' CHECK (status IN ('offline', 'available', 'busy', 'post_work', 'break', 'lunch', 'other_absence', 'cooldown')),
+    connected_at TIMESTAMPTZ DEFAULT now(),
+    updated_at TIMESTAMPTZ DEFAULT now(),
+    cooldown_until TIMESTAMPTZ
+  );
+
+  -- Live pre-QA functions matching actual production signatures & issues
+  CREATE OR REPLACE FUNCTION public.user_in_household(hid UUID) RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+    SELECT EXISTS (SELECT 1 FROM public.profiles WHERE id = auth.uid() AND household_id = hid);
+  $$;
+
+  CREATE OR REPLACE FUNCTION public.is_user_admin() RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+    SELECT lower(COALESCE(auth.jwt()->>'email', '')) = 'apersson508@gmail.com'
+        OR EXISTS (SELECT 1 FROM public.system_admins sa WHERE sa.user_id = auth.uid());
+  $$;
+
+  CREATE OR REPLACE FUNCTION public.admin_delete_user(target_user_id UUID) RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER AS $$
+  BEGIN
+    IF NOT public.is_user_admin() THEN RAISE EXCEPTION 'Not authorized'; END IF;
+    DELETE FROM auth.users WHERE id = target_user_id;
+  END;
+  $$;
+  GRANT EXECUTE ON FUNCTION public.admin_delete_user(UUID) TO PUBLIC, anon, authenticated;
+
+  CREATE OR REPLACE FUNCTION public.admin_get_all_users() RETURNS TABLE (id UUID, email VARCHAR) LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
+    SELECT id, email::VARCHAR FROM auth.users;
+  $$;
+  GRANT EXECUTE ON FUNCTION public.admin_get_all_users() TO PUBLIC, anon, authenticated;
+
+  CREATE OR REPLACE FUNCTION public.set_user_role(target_user_id UUID, new_role TEXT) RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+  BEGIN
+    UPDATE public.profiles SET role = new_role WHERE id = target_user_id;
+  END;
+  $$;
+
+  CREATE OR REPLACE FUNCTION public.set_admin_secret(secret_key VARCHAR, secret_value VARCHAR) RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+  BEGIN
+    INSERT INTO public.admin_secrets (key, value) VALUES (secret_key, secret_value) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+  END;
+  $$;
+
+  CREATE OR REPLACE FUNCTION public.system_auto_assign_ticket(target_agent_id UUID DEFAULT NULL) RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+  BEGIN RETURN; END;
+  $$;
+  GRANT EXECUTE ON FUNCTION public.system_auto_assign_ticket(UUID) TO authenticated;
+
+  CREATE OR REPLACE FUNCTION public.unclaim_chat_session(target_session_id UUID) RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+  BEGIN UPDATE public.chat_sessions SET status='waiting', assigned_to=NULL WHERE id=target_session_id; END;
+  $$;
+
+  CREATE OR REPLACE FUNCTION public.accept_assigned_chat_session(target_session_id UUID, p_first_name TEXT DEFAULT '') RETURNS public.chat_sessions LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+  DECLARE v public.chat_sessions;
+  BEGIN UPDATE public.chat_sessions SET status='active' WHERE id=target_session_id RETURNING * INTO v; RETURN v; END;
+  $$;
+
+  CREATE OR REPLACE FUNCTION public.release_chat_session(target_session_id UUID, next_status TEXT DEFAULT 'available') RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+  BEGIN UPDATE public.chat_sessions SET status='closed' WHERE id=target_session_id; END;
+  $$;
+
+  CREATE OR REPLACE FUNCTION public.trigger_push_on_assignment() RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+  BEGIN RETURN NEW; END;
+  $$;
+  GRANT EXECUTE ON FUNCTION public.trigger_push_on_assignment() TO authenticated;
+
+  CREATE TRIGGER on_ticket_assigned_send_push
+    AFTER UPDATE ON public.chat_sessions
+    FOR EACH ROW EXECUTE FUNCTION public.trigger_push_on_assignment();
+
+  -- Actual live RLS policy names before QA migrations
+  ALTER TABLE public.system_admins ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY "Public kan läsa system_admins" ON public.system_admins FOR SELECT USING (true);
+
+  ALTER TABLE public.admin_push_subscriptions ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY "Admins can manage their push subscriptions" ON public.admin_push_subscriptions
+    FOR ALL TO authenticated
+    USING (public.is_user_admin() AND admin_email = lower(auth.jwt()->>'email'))
+    WITH CHECK (public.is_user_admin() AND admin_email = lower(auth.jwt()->>'email'));
+
+  ALTER TABLE public.user_incomes ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY "Users can view incomes" ON public.user_incomes FOR SELECT USING (household_id IN (SELECT household_id FROM public.profiles WHERE id = auth.uid()));
+  CREATE POLICY "Users can insert incomes" ON public.user_incomes FOR INSERT WITH CHECK (household_id IN (SELECT household_id FROM public.profiles WHERE id = auth.uid()) AND user_id = auth.uid());
+  CREATE POLICY "Users can update incomes" ON public.user_incomes FOR UPDATE USING (household_id IN (SELECT household_id FROM public.profiles WHERE id = auth.uid()) AND user_id = auth.uid());
+  CREATE POLICY "Users can delete incomes" ON public.user_incomes FOR DELETE USING (household_id IN (SELECT household_id FROM public.profiles WHERE id = auth.uid()) AND user_id = auth.uid());
+
+  ALTER TABLE public.households ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY "Users can view their household" ON public.households FOR SELECT USING (public.user_in_household(id));
+  CREATE POLICY "Users can insert households" ON public.households FOR INSERT TO authenticated WITH CHECK (true);
+
+  ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY "Users can read profiles in their household" ON public.profiles FOR SELECT USING (id = auth.uid() OR public.user_in_household(household_id));
+
+  ALTER TABLE public.accounts ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY "Household access" ON public.accounts FOR ALL USING (public.user_in_household(household_id)) WITH CHECK (public.user_in_household(household_id));
+
+  ALTER TABLE public.bills ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY "Household access" ON public.bills FOR ALL USING (public.user_in_household(household_id)) WITH CHECK (public.user_in_household(household_id));
+
+  ALTER TABLE public.push_subscriptions ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY "Users can manage their own subscriptions" ON public.push_subscriptions FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+  ALTER TABLE public.funnel_events ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY "Admin read funnel events" ON public.funnel_events FOR SELECT TO authenticated USING (public.is_user_admin());
+
+  ALTER TABLE public.chat_sessions ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY "Chat agents can view all chat sessions" ON public.chat_sessions FOR SELECT USING (true);
+  CREATE POLICY "Chat agents can update all chat sessions" ON public.chat_sessions FOR UPDATE USING (true);
+  CREATE POLICY "Users can create own chat sessions" ON public.chat_sessions FOR INSERT WITH CHECK (true);
+
+  ALTER TABLE public.chat_messages ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY "Chat agents can view all messages" ON public.chat_messages FOR SELECT USING (true);
+  CREATE POLICY "Chat agents can insert messages" ON public.chat_messages FOR INSERT WITH CHECK (true);
+
+  ALTER TABLE public.agent_sessions ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY "Agents can manage own session" ON public.agent_sessions FOR ALL USING (agent_id = auth.uid());
+  CREATE POLICY "Chat agents can view agent sessions" ON public.agent_sessions FOR SELECT USING (true);
+
+  GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;
+  GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
+  GRANT SELECT ON public.global_settings TO anon;
+`;

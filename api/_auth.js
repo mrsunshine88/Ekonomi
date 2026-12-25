@@ -55,6 +55,21 @@ export function verifyCronSecret(headers, expectedSecret) {
 }
 
 /**
+ * Server-to-server internal push authentication (e.g. Supabase Edge Function -> /api/send-push).
+ * Uses constant-time comparison on X-Internal-Push-Secret and fails closed if unconfigured.
+ */
+export function verifyInternalPushSecret(headers, expectedSecret) {
+  if (!headers || typeof expectedSecret !== 'string') {
+    return false;
+  }
+  const raw = headers['x-internal-push-secret'] ?? headers['X-Internal-Push-Secret'];
+  if (typeof raw !== 'string') {
+    return false;
+  }
+  return timingSafeEqualStr(raw.trim(), expectedSecret.trim());
+}
+
+/**
  * Returns the explicit allowlist of origins permitted to call browser-facing API endpoints.
  */
 export function getAllowedOrigins(env = process.env) {

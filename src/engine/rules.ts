@@ -27,6 +27,19 @@ export function fromOre(ore: number): number {
   return ore === 0 ? 0 : ore / 100;
 }
 
+/**
+ * SE-111: Normaliserar bills.is_auto_transfer från DB/UI så att historiska
+ * strängvärden som 'false', 'none' eller blanksteg aldrig tolkas som aktivt autogiro.
+ */
+export function normalizeAutoTransfer(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'false' || lower === 'none') return undefined;
+  return trimmed;
+}
+
 export function isLeapYear(year: number): boolean {
   return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
 }

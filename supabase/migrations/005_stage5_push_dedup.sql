@@ -32,6 +32,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_push_subs_user_endpoint
 -- (t.ex. vid gemensam bankimport), medan vanliga medlemmar enbart kan hantera sina egna inkomster
 ALTER TABLE public.user_incomes ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Users can insert incomes" ON public.user_incomes;
+DROP POLICY IF EXISTS "Users can update incomes" ON public.user_incomes;
 DROP POLICY IF EXISTS "Users can insert own incomes" ON public.user_incomes;
 DROP POLICY IF EXISTS "Users can update own incomes" ON public.user_incomes;
 DROP POLICY IF EXISTS "user_incomes_insert_self_or_owner" ON public.user_incomes;

@@ -11,7 +11,13 @@ BEGIN;
 -- 1. Säkerställ kolumner & status-stöd utan att påverka befintlig data
 -- ----------------------------------------------------------------------------
 ALTER TABLE public.chat_sessions
-  ADD COLUMN IF NOT EXISTS customer_email TEXT;
+  ADD COLUMN IF NOT EXISTS customer_email TEXT,
+  ADD COLUMN IF NOT EXISTS last_push_notified_agent UUID,
+  ADD COLUMN IF NOT EXISTS last_push_notified_at TIMESTAMPTZ;
+
+-- SE-110: Ta bort föråldrad oautentiserad pg_net push-trigger från live-schemat
+DROP TRIGGER IF EXISTS on_ticket_assigned_send_push ON public.chat_sessions;
+DROP FUNCTION IF EXISTS public.trigger_push_on_assignment();
 
 ALTER TABLE public.profiles
   ADD COLUMN IF NOT EXISTS first_name TEXT,
@@ -66,6 +72,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_push_subs_email_endpoint
 
 ALTER TABLE public.admin_push_subscriptions ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Admins can manage their push subscriptions" ON public.admin_push_subscriptions;
 DROP POLICY IF EXISTS "Admins can manage admin push subscriptions" ON public.admin_push_subscriptions;
 DROP POLICY IF EXISTS "admin_push_subs_admin_or_agent_access" ON public.admin_push_subscriptions;
 CREATE POLICY "admin_push_subs_admin_or_agent_access"
@@ -707,6 +714,9 @@ AS $$
 DECLARE
   v_session_id UUID;
   v_msg_id UUID;
+  v_final_status TEXT;
+  v_assigned_to UUID;
+  v_assigned_name TEXT;
 BEGIN
   IF NULLIF(btrim(COALESCE(p_from_email, '')), '') IS NULL
      OR NULLIF(btrim(COALESCE(p_body, '')), '') IS NULL THEN
@@ -736,12 +746,71 @@ BEGIN
 
   PERFORM public.system_auto_assign_ticket(NULL);
 
-  RETURN jsonb_build_object('session_id', v_session_id, 'message_id', v_msg_id);
+  SELECT cs.status, cs.assigned_to, cs.assigned_name
+  INTO v_final_status, v_assigned_to, v_assigned_name
+  FROM public.chat_sessions cs
+  WHERE cs.id = v_session_id;
+
+  RETURN jsonb_build_object(
+    'session_id', v_session_id,
+    'message_id', v_msg_id,
+    'status', v_final_status,
+    'assigned_to', v_assigned_to,
+    'assigned_name', v_assigned_name
+  );
 END;
 $$;
 
 REVOKE ALL ON FUNCTION public.ingest_incoming_email_ticket(TEXT, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ingest_incoming_email_ticket(TEXT, TEXT, TEXT, TEXT) TO service_role;
+
+-- ----------------------------------------------------------------------------
+-- 9b. SE-110: Atomär push-deduplicering per tilldelning (0 dubbla & 0 missade pushnotiser)
+-- ----------------------------------------------------------------------------
+DROP FUNCTION IF EXISTS public.claim_assignment_push(UUID);
+CREATE OR REPLACE FUNCTION public.claim_assignment_push(p_session_id UUID)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  v_session public.chat_sessions%ROWTYPE;
+BEGIN
+  IF p_session_id IS NULL THEN
+    RETURN FALSE;
+  END IF;
+
+  SELECT *
+  INTO v_session
+  FROM public.chat_sessions
+  WHERE id = p_session_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN FALSE;
+  END IF;
+
+  IF v_session.status <> 'assigned' OR v_session.assigned_to IS NULL THEN
+    RETURN FALSE;
+  END IF;
+
+  IF v_session.last_push_notified_agent IS NOT DISTINCT FROM v_session.assigned_to
+     AND v_session.last_push_notified_at IS NOT DISTINCT FROM v_session.updated_at THEN
+    RETURN FALSE;
+  END IF;
+
+  UPDATE public.chat_sessions
+  SET last_push_notified_agent = v_session.assigned_to,
+      last_push_notified_at = v_session.updated_at
+  WHERE id = p_session_id;
+
+  RETURN TRUE;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.claim_assignment_push(UUID) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_assignment_push(UUID) TO service_role;
 
 -- ----------------------------------------------------------------------------
 -- 10. SE-082: Exakt chatt-köplats + säker kundstängning av väntande/tilldelad chatt

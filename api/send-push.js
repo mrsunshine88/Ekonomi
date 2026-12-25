@@ -6,6 +6,7 @@ import {
   extractBearerToken,
   isValidUuid,
   timingSafeEqualStr,
+  verifyInternalPushSecret,
   verifySystemAdmin,
 } from './_auth.js';
 
@@ -39,19 +40,22 @@ export default async function handler(req, res) {
 
   const payload = req.body && typeof req.body === 'object' ? req.body : {};
   const supabase = createClient(supabaseUrl, supabaseServiceKey);
+  const isInternalPush = verifyInternalPushSecret(req.headers, process.env.CRON_SECRET);
   const hasBearerHeader = extractBearerToken(req.headers) !== null;
   const sessionId = typeof payload.session_id === 'string' ? payload.session_id.trim() : '';
   const visitorId = typeof payload.visitor_id === 'string' ? payload.visitor_id.trim() : '';
 
   let authenticatedUser = null;
-  if (hasBearerHeader) {
-    const auth = await authenticateRequest(supabase, req);
-    if (!auth.ok) {
-      return res.status(auth.status).json({ error: auth.error });
+  if (!isInternalPush) {
+    if (hasBearerHeader) {
+      const auth = await authenticateRequest(supabase, req);
+      if (!auth.ok) {
+        return res.status(auth.status).json({ error: auth.error });
+      }
+      authenticatedUser = auth.user;
+    } else if (!isValidUuid(sessionId) || visitorId.length === 0) {
+      return res.status(401).json({ error: 'Autentisering krävs.' });
     }
-    authenticatedUser = auth.user;
-  } else if (!isValidUuid(sessionId) || visitorId.length === 0) {
-    return res.status(401).json({ error: 'Autentisering krävs.' });
   }
 
   if (payload.action !== 'assigned') {
@@ -80,28 +84,43 @@ export default async function handler(req, res) {
     }
 
     // Verifiera att anroparen är behörig för exakt denna session
-    if (authenticatedUser) {
-      const isParticipant =
-        chatSession.user_id === authenticatedUser.id ||
-        chatSession.assigned_to === authenticatedUser.id;
-      if (!isParticipant) {
-        const adminCheck = await verifySystemAdmin(supabase, authenticatedUser);
-        if (!adminCheck.ok) {
+    if (!isInternalPush) {
+      if (authenticatedUser) {
+        const isParticipant =
+          chatSession.user_id === authenticatedUser.id ||
+          chatSession.assigned_to === authenticatedUser.id;
+        if (!isParticipant) {
+          const adminCheck = await verifySystemAdmin(supabase, authenticatedUser);
+          if (!adminCheck.ok) {
+            return res.status(403).json({ error: 'Åtkomst nekad till detta ärende.' });
+          }
+        }
+      } else {
+        const isMatchingVisitor =
+          chatSession.user_id === null &&
+          typeof chatSession.visitor_id === 'string' &&
+          timingSafeEqualStr(visitorId, chatSession.visitor_id);
+        if (!isMatchingVisitor) {
           return res.status(403).json({ error: 'Åtkomst nekad till detta ärende.' });
         }
-      }
-    } else {
-      const isMatchingVisitor =
-        chatSession.user_id === null &&
-        typeof chatSession.visitor_id === 'string' &&
-        timingSafeEqualStr(visitorId, chatSession.visitor_id);
-      if (!isMatchingVisitor) {
-        return res.status(403).json({ error: 'Åtkomst nekad till detta ärende.' });
       }
     }
 
     if (chatSession.status !== 'assigned' || !chatSession.assigned_to) {
       return res.status(200).json({ success: true, sent: 0, failed: 0 });
+    }
+
+    // SE-110: Atomär push-deduplicering per (assigned_to, updated_at) så ChatBubble + SupportView
+    // eller webhook_incoming_email aldrig skickar dubbla notiser för samma tilldelning
+    const { data: pushClaimed, error: claimErr } = await supabase.rpc('claim_assignment_push', {
+      p_session_id: sessionId,
+    });
+    if (claimErr) {
+      console.error('Failed to claim assignment push:', claimErr);
+      return res.status(500).json({ error: 'Kunde inte verifiera notisstatus.' });
+    }
+    if (pushClaimed === false) {
+      return res.status(200).json({ success: true, sent: 0, failed: 0, deduplicated: true });
     }
 
     // Hämta tilldelad agents e-post från serverdata
@@ -114,6 +133,7 @@ export default async function handler(req, res) {
         .maybeSingle();
       targetEmail = agentProfile?.email || '';
     }
+    targetEmail = targetEmail.trim().toLowerCase();
 
     if (!targetEmail) {
       return res.status(200).json({ success: true, sent: 0, failed: 0 });

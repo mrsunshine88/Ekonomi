@@ -6,7 +6,7 @@ import toast from 'react-hot-toast';
 import * as Sentry from '@sentry/react';
 import { runRelationalMigration } from './migrateToRelational';
 import { safeParseAmount, safeParseBill, safeParseAccount, safeParsePrivateBill } from './validators';
-import { hasExplicitBillAmount, isBillActiveInMonth, isBillScheduledInMonth, normalizeLoanBreakdown, resolveBillAmount } from './engine/rules';
+import { hasExplicitBillAmount, isBillActiveInMonth, isBillScheduledInMonth, normalizeAutoTransfer, normalizeLoanBreakdown, resolveBillAmount } from './engine/rules';
 import { getLockedAccountIds, getPaymentIdsToUnlock } from './engine/paymentIds';
 import {
   createPrivateMonthSnapshot,
@@ -338,7 +338,7 @@ export const useStore = create<StoreState>((set, get) => ({
           defaultAmount: Number(b.default_amount), interval: b.interval, customMonths: b.custom_months ?? undefined,
           warnIfZero: b.warn_if_zero, isLoan: b.is_loan, totalDebt: b.total_debt != null ? Number(b.total_debt) : undefined,
           fixedFee: b.fixed_fee != null ? Number(b.fixed_fee) : 0,
-          isArchived: b.is_archived, isAutoTransfer: b.is_auto_transfer || undefined,
+          isArchived: b.is_archived, isAutoTransfer: normalizeAutoTransfer(b.is_auto_transfer),
           startMonth: b.start_month ?? undefined, endMonth: b.end_month ?? undefined
         })) : [],
         months: preservedMonths,

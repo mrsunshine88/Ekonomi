@@ -301,8 +301,8 @@ DECLARE
   v_target_email TEXT;
   v_founder_id UUID;
   v_new_hh_id UUID;
-  v_shared_acc_id TEXT;
-  v_person_acc_id TEXT;
+  v_shared_acc_id UUID;
+  v_person_acc_id UUID;
 BEGIN
   v_caller_id := auth.uid();
   IF v_caller_id IS NULL THEN
@@ -342,8 +342,8 @@ BEGIN
   VALUES ('free', target_user_id)
   RETURNING id INTO v_new_hh_id;
 
-  v_shared_acc_id := gen_random_uuid()::TEXT;
-  v_person_acc_id := gen_random_uuid()::TEXT;
+  v_shared_acc_id := gen_random_uuid();
+  v_person_acc_id := gen_random_uuid();
 
   INSERT INTO public.accounts (id, household_id, name, type)
   VALUES
@@ -406,7 +406,11 @@ BEGIN
     RETURN jsonb_build_object('success', true, 'household_id', p_invite_code);
   END IF;
 
-  v_caller_email := auth.jwt() ->> 'email';
+  v_caller_email := COALESCE(
+    NULLIF(btrim(COALESCE(auth.jwt() ->> 'email', '')), ''),
+    (SELECT u.email FROM auth.users u WHERE u.id = v_caller_id),
+    ''
+  );
 
   INSERT INTO public.profiles (id, email, household_id, role, person_account_id)
   VALUES (v_caller_id, v_caller_email, p_invite_code, 'member', NULL)

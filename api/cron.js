@@ -5,6 +5,7 @@ import {
   buildReminderPushPayload,
   chunkItems,
   filterEligibleReminderHouseholds,
+  getDispatchDateIso,
   getMatchingReminderDays,
   getReminderTargetMonthId,
 } from './_cronHelpers.js';
@@ -37,6 +38,7 @@ export default async function handler(req, res) {
     const nowDate = new Date();
     const matchingDays = getMatchingReminderDays(nowDate);
     const targetMonthId = getReminderTargetMonthId(nowDate);
+    const dispatchDate = getDispatchDateIso(nowDate);
 
     // SE-013: Inkludera reminder_day 29-31 på månadens sista dag i kortare månader
     const { data: rawHouseholds, error: hhErr } = await supabase
@@ -73,38 +75,59 @@ export default async function handler(req, res) {
       const unhandledHhIds = hhIds.filter((id) => !handledSet.has(id));
       if (unhandledHhIds.length === 0) continue;
 
+      // SE-112: Atomär daglig idempotensreservering per (household_id, target_month_id, dispatch_date)
+      // Förhindrar dubbla utskick vid samtidiga eller upprepade cron-anrop samma dag
+      const { data: claimedRows, error: claimErr } = await supabase.rpc('claim_cron_reminder_dispatches', {
+        p_household_ids: unhandledHhIds,
+        p_target_month_id: targetMonthId,
+        p_dispatch_date: dispatchDate,
+      });
+
+      if (claimErr) throw claimErr;
+
+      const claimedHhIds = (claimedRows || []).map((r) => r.household_id).filter(Boolean);
+      if (claimedHhIds.length === 0) continue;
+
       const { data: profiles, error: profilesErr } = await supabase
         .from('profiles')
-        .select('id')
-        .in('household_id', unhandledHhIds);
+        .select('id, household_id')
+        .in('household_id', claimedHhIds);
 
       if (profilesErr) throw profilesErr;
       if (!profiles || profiles.length === 0) continue;
 
-      const userIds = profiles.map((p) => p.id);
+      const userToHousehold = new Map();
+      const userIds = [];
+      for (const p of profiles) {
+        userIds.push(p.id);
+        if (p.household_id) userToHousehold.set(p.id, p.household_id);
+      }
+
       const { data: subs, error: subsErr } = await supabase
         .from('push_subscriptions')
-        .select('id, subscription')
+        .select('id, user_id, subscription')
         .in('user_id', userIds);
 
       if (subsErr) throw subsErr;
       if (!subs || subs.length === 0) continue;
 
-      // Begränsad parallell push-leverans i batchar om 25
+      // Begränsad parallell push-leverans i batchar om 25 med per-hushåll-spårning för säker retry
+      const hhStats = new Map();
       const deadLetterIds = [];
       for (const subBatch of chunkItems(subs, 25)) {
         const results = await Promise.allSettled(
           subBatch.map(async (subRow) => {
+            const hhId = userToHousehold.get(subRow.user_id) || null;
             try {
               await webpush.sendNotification(subRow.subscription, payload);
-              return { ok: true, deadLetter: false, id: subRow.id };
+              return { ok: true, deadLetter: false, id: subRow.id, hhId };
             } catch (pushErr) {
               const statusCode = pushErr && pushErr.statusCode;
               if (statusCode === 410 || statusCode === 404) {
-                return { ok: false, deadLetter: true, id: subRow.id };
+                return { ok: false, deadLetter: true, id: subRow.id, hhId };
               }
               console.error('Fel vid push:', pushErr);
-              return { ok: false, deadLetter: false, id: subRow.id };
+              return { ok: false, deadLetter: false, id: subRow.id, hhId };
             }
           })
         );
@@ -113,6 +136,26 @@ export default async function handler(req, res) {
           if (r.status === 'fulfilled') {
             if (r.value.ok) sentCount++;
             if (r.value.deadLetter) deadLetterIds.push(r.value.id);
+            if (r.value.hhId) {
+              const stat = hhStats.get(r.value.hhId) || { ok: 0, transientFail: 0 };
+              if (r.value.ok) stat.ok++;
+              else if (!r.value.deadLetter) stat.transientFail++;
+              hhStats.set(r.value.hhId, stat);
+            }
+          }
+        }
+      }
+
+      // Släpp reserveringen enbart för hushåll där ALLA utskick misslyckades med temporärt fel
+      for (const [hhId, stat] of hhStats.entries()) {
+        if (stat.ok === 0 && stat.transientFail > 0) {
+          const { error: relErr } = await supabase.rpc('release_cron_reminder_dispatch', {
+            p_household_id: hhId,
+            p_target_month_id: targetMonthId,
+            p_dispatch_date: dispatchDate,
+          });
+          if (relErr) {
+            console.error('Failed to release cron claim:', relErr);
           }
         }
       }

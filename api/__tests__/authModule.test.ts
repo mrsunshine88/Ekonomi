@@ -5,6 +5,7 @@ import {
   timingSafeEqualStr,
   extractBearerToken,
   verifyCronSecret,
+  verifyInternalPushSecret,
   getAllowedOrigins,
   applyStrictCors,
   authenticateRequest,
@@ -86,6 +87,19 @@ describe('api/_auth.js – komplett säkerhets- & mutationssvit', () => {
     expect(verifyCronSecret({ authorization: 'Bearer real-secret' }, 'real-secret')).toEqual({
       ok: true,
     });
+  });
+
+  it('verifyInternalPushSecret validerar X-Internal-Push-Secret fail-closed och konstanttids-säkert', () => {
+    expect(verifyInternalPushSecret(null as unknown as Record<string, string>, 'secret-1')).toBe(false);
+    expect(verifyInternalPushSecret({ 'x-internal-push-secret': 'secret-1' }, undefined)).toBe(false);
+    expect(verifyInternalPushSecret({ 'x-internal-push-secret': 'secret-1' }, '')).toBe(false);
+    expect(verifyInternalPushSecret({ 'x-internal-push-secret': 'secret-1' }, '   ')).toBe(false);
+    expect(verifyInternalPushSecret({ 'x-internal-push-secret': '   ' }, '   ')).toBe(false);
+    expect(verifyInternalPushSecret({}, 'secret-1')).toBe(false);
+    expect(verifyInternalPushSecret({ 'x-internal-push-secret': 123 as unknown as string }, 'secret-1')).toBe(false);
+    expect(verifyInternalPushSecret({ 'x-internal-push-secret': 'wrong' }, 'secret-1')).toBe(false);
+    expect(verifyInternalPushSecret({ 'x-internal-push-secret': '  secret-1  ' }, 'secret-1')).toBe(true);
+    expect(verifyInternalPushSecret({ 'X-Internal-Push-Secret': 'secret-1' }, '  secret-1  ')).toBe(true);
   });
 
   it('getAllowedOrigins inkluderar produktionsdomäner, giltig APP_URL och localhost enbart utanför prod', () => {

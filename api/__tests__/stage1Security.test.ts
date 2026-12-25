@@ -136,7 +136,15 @@ describe('Etapp 1 – API & Serverless säkerhet (SE-001, SE-002, SE-003, SE-004
     mockStripePortalCreate.mockResolvedValue({ url: 'https://billing.stripe.com/session/test_portal' });
     mockStripeCheckoutCreate.mockResolvedValue({ url: 'https://checkout.stripe.com/pay/test_checkout' });
     mockStripeCustomerCreate.mockResolvedValue({ id: 'cus_stage1_test_1' });
-    mockSupabaseRpc.mockResolvedValue({ data: { ok: true, stripe_status: 'free', stripe_customer_id: null }, error: null });
+    mockSupabaseRpc.mockImplementation((fnName: string) => {
+      if (fnName === 'claim_assignment_push') {
+        return Promise.resolve({ data: true, error: null });
+      }
+      if (fnName === 'claim_cron_reminder_dispatches') {
+        return Promise.resolve({ data: [], error: null });
+      }
+      return Promise.resolve({ data: { ok: true, stripe_status: 'free', stripe_customer_id: null }, error: null });
+    });
     mockSendNotification.mockResolvedValue({ statusCode: 201 });
   });
 

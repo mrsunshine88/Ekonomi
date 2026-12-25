@@ -12,6 +12,7 @@ const MIGRATION_FILES = [
   '005_stage5_push_dedup.sql',
   '006_stage6_admin_panel.sql',
   '007_stage7_support_system.sql',
+  '008_cron_reminder_idempotency.sql',
 ] as const;
 
 const MIGRATIONS = MIGRATION_FILES.map((name) => ({

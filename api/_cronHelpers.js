@@ -8,6 +8,13 @@ export function getReminderTargetMonthId(nowDate) {
   return `${targetYear}-${String(targetMonth).padStart(2, '0')}`;
 }
 
+export function getDispatchDateIso(nowDate) {
+  const year = nowDate.getUTCFullYear();
+  const month = String(nowDate.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(nowDate.getUTCDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export function getMatchingReminderDays(nowDate) {
   const year = nowDate.getUTCFullYear();
   const monthIndex = nowDate.getUTCMonth();

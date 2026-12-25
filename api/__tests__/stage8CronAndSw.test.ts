@@ -6,6 +6,7 @@ import {
   buildReminderPushPayload,
   chunkItems,
   filterEligibleReminderHouseholds,
+  getDispatchDateIso,
   getMatchingReminderDays,
   getReminderTargetMonthId,
   // @ts-expect-error JS helper module
@@ -76,6 +77,8 @@ describe('Stage 8 Cron Helpers, api/cron.js & push-sw.js (SE-007, SE-011, SE-012
       expect(getReminderTargetMonthId(new Date('2026-08-31T10:00:00Z'))).toBe('2026-09');
       expect(getReminderTargetMonthId(new Date('2026-10-31T10:00:00Z'))).toBe('2026-11');
       expect(getReminderTargetMonthId(new Date('2026-12-31T10:00:00Z'))).toBe('2027-01');
+      expect(getDispatchDateIso(new Date('2026-01-05T08:00:00Z'))).toBe('2026-01-05');
+      expect(getDispatchDateIso(new Date('2026-12-31T23:59:59Z'))).toBe('2026-12-31');
     });
 
     it('SE-013: matches reminder_day 29-31 on the last day of shorter months (non-leap Feb, leap Feb, April)', () => {
@@ -178,6 +181,15 @@ describe('Stage 8 Cron Helpers, api/cron.js & push-sw.js (SE-007, SE-011, SE-012
       let checkedHhIds: string[] = [];
 
       createClientMock.mockReturnValue({
+        rpc: vi.fn().mockImplementation((name: string, params: { p_household_ids?: string[] }) => {
+          if (name === 'claim_cron_reminder_dispatches') {
+            return Promise.resolve({
+              data: (params.p_household_ids || []).map((id) => ({ household_id: id })),
+              error: null,
+            });
+          }
+          return Promise.resolve({ data: null, error: null });
+        }),
         from: vi.fn((table: string) => {
           if (table === 'household_settings') {
             return {
@@ -212,7 +224,7 @@ describe('Stage 8 Cron Helpers, api/cron.js & push-sw.js (SE-007, SE-011, SE-012
           if (table === 'profiles') {
             return {
               select: () => ({
-                in: vi.fn().mockResolvedValue({ data: [{ id: 'u-1' }], error: null }),
+                in: vi.fn().mockResolvedValue({ data: [{ id: 'u-1', household_id: 'hh-enabled' }], error: null }),
               }),
             };
           }
@@ -220,7 +232,7 @@ describe('Stage 8 Cron Helpers, api/cron.js & push-sw.js (SE-007, SE-011, SE-012
             return {
               select: () => ({
                 in: vi.fn().mockResolvedValue({
-                  data: [{ id: 'sub-1', subscription: { endpoint: 'https://push.test/1' } }],
+                  data: [{ id: 'sub-1', user_id: 'u-1', subscription: { endpoint: 'https://push.test/1' } }],
                   error: null,
                 }),
               }),

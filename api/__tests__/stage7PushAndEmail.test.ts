@@ -62,6 +62,7 @@ describe('Stage 7 API Verification — api/send-push.js (SE-015)', () => {
     const agentId = '22222222-2222-4222-8222-222222222222';
 
     createClientMock.mockReturnValue({
+      rpc: vi.fn().mockResolvedValue({ data: true, error: null }),
       auth: {
         getUser: vi.fn().mockResolvedValue({
           data: { user: { id: agentId, email: 'agent@smartekonomi.nu' } },
