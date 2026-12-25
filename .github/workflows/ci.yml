@@ -36,7 +36,7 @@ jobs:
         run: npx tsc -b
 
       - name: ESLint on Hardened Modules
-        run: npx eslint src/authHelpers.ts src/authHelpers.test.ts src/cloudRace.test.ts src/test e2e/auth.spec.ts
+        run: npx eslint src/authHelpers.ts src/authHelpers.test.ts src/cloudRace.test.ts src/test e2e/auth.spec.ts e2e/isolation.ts e2e/app.spec.ts e2e/navigation.spec.ts e2e/robustness.spec.ts
 
       - name: Production Build Verification
         run: npx vite build

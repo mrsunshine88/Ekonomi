@@ -1,12 +1,12 @@
 import { test, expect, type Page } from '@playwright/test';
-import { setupIsolatedNetwork } from './isolation';
+import { getSupabaseStorageKey, setupIsolatedNetwork } from './isolation';
 
 /**
  * E2E-tester för autentisering
  * Testar inloggning, felhantering, lösenordsåterställning och auth-uppstartsflöden.
  */
 
-const STORAGE_KEY = 'sb-radulzfekkupfxclruzk-auth-token';
+const STORAGE_KEY = getSupabaseStorageKey();
 
 interface FakeUser {
   id: string;
@@ -176,6 +176,10 @@ test.describe('Autentisering', () => {
 
 test.describe('Auth-uppstart och regressionstester', () => {
   test.use({ serviceWorkers: 'block' });
+
+  test.beforeEach(async ({ page }) => {
+    await setupIsolatedNetwork(page);
+  });
 
   test('Sidladdning med utgången token fastnar inte i deadlock (Laddar...)', async ({ page }) => {
     const userId = '00000000-0000-4000-8000-000000000001';
