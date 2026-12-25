@@ -6,10 +6,9 @@ import {
   getBillPaidHistory,
   isBillActiveInMonth,
   isBillMissingInMonth,
-  normalizeLoanBreakdown,
-  resolveBillAmount
+  normalizeLoanBreakdown
 } from '../engine/rules';
-import { isPrivateMonthLockedForUser } from '../engine/snapshots';
+import { isPrivateMonthLockedForUser, resolvePrivateBillAmountWithSnapshot } from '../engine/snapshots';
 
 interface Props {
   currentMonth: string;
@@ -42,13 +41,17 @@ export default function PrivateView({ currentMonth }: Props) {
   const monthData = state.privateMonths?.[currentMonth] || { monthId: currentMonth, billAmounts: {}, handledPayments: {} };
   
   const myBills = (state.privateBills || [])
-    .filter(b => b.userId === activeUserId && isBillActiveInMonth(b, currentMonth, monthData))
+    .filter(
+      b =>
+        b.userId === activeUserId &&
+        (isBillActiveInMonth(b, currentMonth, monthData) || resolvePrivateBillAmountWithSnapshot(b, currentMonth, monthData, activeUserId) > 0)
+    )
     .sort((a, b) => a.name.localeCompare(b.name, 'sv'));
   
   const isLocked = isViewingOther || isPrivateMonthLockedForUser(monthData, activeUserId);
 
   const totalPrivateCost = myBills.reduce((acc, bill) => {
-    return acc + resolveBillAmount(bill, currentMonth, monthData);
+    return acc + resolvePrivateBillAmountWithSnapshot(bill, currentMonth, monthData, activeUserId);
   }, 0);
 
   return (
@@ -115,7 +118,7 @@ export default function PrivateView({ currentMonth }: Props) {
           
           <div className="bill-list">
             {myBills.map(bill => {
-              const amount = resolveBillAmount(bill, currentMonth, monthData);
+              const amount = resolvePrivateBillAmountWithSnapshot(bill, currentMonth, monthData, activeUserId);
               const normalizedAmort = bill.isLoan
                 ? normalizeLoanBreakdown(amount, monthData.billAmortization?.[bill.id], bill.fixedFee).amortization
                 : amount;

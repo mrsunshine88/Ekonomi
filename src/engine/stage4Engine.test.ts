@@ -15,6 +15,8 @@ import {
   hasActiveSharedLock,
   isPrivateMonthLockedForUser,
   resolvePersonSummaryWithSnapshot,
+  resolvePrivateBillAmountWithSnapshot,
+  resolveSharedBillAmountWithSnapshot,
   resolveSharedMonthCalculation
 } from './snapshots';
 import { createBaseFixture } from './testFixtures';
@@ -355,5 +357,31 @@ describe('Stage 4 snapshots.ts — immutable lock snapshots & lifecycle (SE-107,
       totalExpense: 555.56,
       leftover: 29444.44
     });
+
+    // resolveSharedBillAmountWithSnapshot & resolvePrivateBillAmountWithSnapshot (Defect #4)
+    const billEl = state.bills[0];
+    const billMissing = { id: 'b_added_later', defaultAmount: 777, interval: 'all' as const };
+    // Locked with snapshot -> frozen 1000, added-later bill -> 0
+    expect(resolveSharedBillAmountWithSnapshot({ ...billEl, defaultAmount: 9999 }, '2026-01', mutatedState.months['2026-01'])).toBe(1000);
+    expect(resolveSharedBillAmountWithSnapshot(billMissing, '2026-01', mutatedState.months['2026-01'])).toBe(0);
+    // Unlocked -> live amount
+    expect(resolveSharedBillAmountWithSnapshot(billMissing, '2026-01', unlockedState.months['2026-01'])).toBe(777);
+    expect(resolveSharedBillAmountWithSnapshot(billMissing, '2026-01', undefined)).toBe(777);
+
+    // Private snapshot bill amount resolution
+    const pGym = mutatedState.privateBills![0]; // defaultAmount raised to 999, snapshot has 499
+    const pMissing = { id: 'pb_new', defaultAmount: 333, interval: 'all' as const };
+    expect(resolvePrivateBillAmountWithSnapshot(pGym, '2026-01', mutatedState.privateMonths!['2026-01'], 'user_anna')).toBe(499);
+    expect(resolvePrivateBillAmountWithSnapshot(pMissing, '2026-01', mutatedState.privateMonths!['2026-01'], 'user_anna')).toBe(0);
+    // Locked without snapshot -> live
+    expect(resolvePrivateBillAmountWithSnapshot(pMissing, '2026-01', lockedNoSnap.privateMonths!['2026-01'], 'user_anna')).toBe(333);
+    // Unlocked (Erik) -> live
+    expect(resolvePrivateBillAmountWithSnapshot(pMissing, '2026-01', mutatedState.privateMonths!['2026-01'], 'user_erik')).toBe(333);
+    // Unlocked (Anna) even if stale lockSnapshotsByUser entry exists -> MUST use live amount, never stale snapshot!
+    const unlockedPrivateWithStaleSnap = {
+      ...mutatedState.privateMonths!['2026-01'],
+      lockedByUser: { user_anna: false }
+    };
+    expect(resolvePrivateBillAmountWithSnapshot(pGym, '2026-01', unlockedPrivateWithStaleSnap, 'user_anna')).toBe(999);
   });
 });

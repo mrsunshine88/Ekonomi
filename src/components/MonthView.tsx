@@ -5,10 +5,10 @@ import {
   isBillActiveInMonth,
   isBillMissingInMonth,
   normalizeLoanBreakdown,
-  resolveBillAmount,
   resolvePersonIncomes
 } from '../engine/rules';
 import { getLockedAccountIds, TOP_TOTAL_LOCK } from '../engine/paymentIds';
+import { resolveSharedBillAmountWithSnapshot } from '../engine/snapshots';
 import OnboardingWizard from './OnboardingWizard';
 import PaywallModal from './PaywallModal';
 import { useState } from 'react';
@@ -54,11 +54,13 @@ export default function MonthView({ currentMonth, readOnly }: Props) {
   const validAccountIds = new Set(state.accounts.map(a => a.id));
   const totalSum = state.bills.reduce((acc, bill) => {
     if (!validAccountIds.has(bill.accountId)) return acc;
-    return acc + resolveBillAmount(bill, currentMonth, monthData);
+    return acc + resolveSharedBillAmountWithSnapshot(bill, currentMonth, monthData);
   }, 0);
 
   const hasProportionalBill = state.bills.some(
-    b => b.splitType === 'proportional' && isBillActiveInMonth(b, currentMonth, monthData)
+    b =>
+      b.splitType === 'proportional' &&
+      (isBillActiveInMonth(b, currentMonth, monthData) || resolveSharedBillAmountWithSnapshot(b, currentMonth, monthData) > 0)
   );
 
   let proportionalInfo = '';
@@ -80,7 +82,11 @@ export default function MonthView({ currentMonth, readOnly }: Props) {
 
   const renderCategory = (account: Account) => {
     const categoryBills = state.bills
-      .filter(b => b.accountId === account.id && isBillActiveInMonth(b, currentMonth, monthData))
+      .filter(
+        b =>
+          b.accountId === account.id &&
+          (isBillActiveInMonth(b, currentMonth, monthData) || resolveSharedBillAmountWithSnapshot(b, currentMonth, monthData) > 0)
+      )
       .sort((a, b) => a.name.localeCompare(b.name, 'sv'));
     if (categoryBills.length === 0) return null;
 
@@ -91,7 +97,7 @@ export default function MonthView({ currentMonth, readOnly }: Props) {
         </h3>
         <div className="bill-list">
           {categoryBills.map(bill => {
-            const amount = resolveBillAmount(bill, currentMonth, monthData);
+            const amount = resolveSharedBillAmountWithSnapshot(bill, currentMonth, monthData);
             const normalizedAmort = bill.isLoan
               ? normalizeLoanBreakdown(amount, monthData.billAmortization?.[bill.id], bill.fixedFee).amortization
               : amount;

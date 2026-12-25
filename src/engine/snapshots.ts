@@ -1,6 +1,9 @@
 import type {
   AppState,
+  BillDefinition,
   CalculationResult,
+  MonthData,
+  PrivateBill,
   PrivateMonthData,
   PrivateMonthLockSnapshot,
   SharedMonthLockSnapshot
@@ -98,6 +101,32 @@ export function createPrivateMonthSnapshot(
     billAmounts,
     totalPrivateCost: fromOre(totalOre)
   };
+}
+
+export function resolveSharedBillAmountWithSnapshot(
+  bill: Pick<BillDefinition, 'id' | 'defaultAmount' | 'interval' | 'customMonths' | 'startMonth' | 'endMonth' | 'isArchived'>,
+  monthId: string,
+  monthData?: MonthData
+): number {
+  if (monthData?.lockSnapshot && hasActiveSharedLock(monthData.handledPayments)) {
+    return monthData.lockSnapshot.billAmounts[bill.id] ?? 0;
+  }
+  return resolveBillAmount(bill, monthId, monthData);
+}
+
+export function resolvePrivateBillAmountWithSnapshot(
+  bill: Pick<PrivateBill, 'id' | 'defaultAmount' | 'interval' | 'customMonths' | 'startMonth' | 'endMonth' | 'isArchived'>,
+  monthId: string,
+  monthData: PrivateMonthData | undefined,
+  userId: string
+): number {
+  if (isPrivateMonthLockedForUser(monthData, userId)) {
+    const snap = monthData!.lockSnapshotsByUser?.[userId];
+    if (snap) {
+      return snap.billAmounts[bill.id] ?? 0;
+    }
+  }
+  return resolveBillAmount(bill, monthId, monthData);
 }
 
 export function resolveSharedMonthCalculation(

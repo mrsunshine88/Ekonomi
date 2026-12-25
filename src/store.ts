@@ -6,7 +6,7 @@ import toast from 'react-hot-toast';
 import * as Sentry from '@sentry/react';
 import { runRelationalMigration } from './migrateToRelational';
 import { safeParseAmount, safeParseBill, safeParseAccount, safeParsePrivateBill } from './validators';
-import { isBillActiveInMonth, normalizeLoanBreakdown, resolveBillAmount } from './engine/rules';
+import { hasExplicitBillAmount, isBillActiveInMonth, isBillScheduledInMonth, normalizeLoanBreakdown, resolveBillAmount } from './engine/rules';
 import { getLockedAccountIds, getPaymentIdsToUnlock } from './engine/paymentIds';
 import {
   createPrivateMonthSnapshot,
@@ -247,7 +247,7 @@ export const useStore = create<StoreState>((set, get) => ({
         { data: privateMonthAmounts, error: privateMonthAmountsError },
         { data: privateMonthLocks, error: privateMonthLocksError },
         { data: privateMonthAnomalies, error: privateMonthAnomaliesError },
-        { data: settings },
+        { data: settings, error: settingsError },
         { data: profiles, error: profilesError },
         { data: householdData, error: householdError },
         { data: globalSettings, error: globalSettingsError },
@@ -275,7 +275,13 @@ export const useStore = create<StoreState>((set, get) => ({
 
       if (!isCurrentCloudSession()) return;
 
-      // SE-025: Avbryt och behåll befintligt state om kärnfrågor returnerar databasfel (töm aldrig räkningar/månader vid nätverksfel)
+      // SE-025 & SE-107: Avbryt och behåll befintligt state om kärn- eller snapshot-frågor ger verkligt DB-fel
+      // (tillåt enbart saknad tabell 42P01/PGRST205 för stegvis utrullning av migrering 004)
+      const fatalSharedSnapErr =
+        sharedSnapshotsError && !isOptionalTableMissingError(sharedSnapshotsError) ? sharedSnapshotsError : null;
+      const fatalPrivateSnapErr =
+        privateSnapshotsError && !isOptionalTableMissingError(privateSnapshotsError) ? privateSnapshotsError : null;
+
       const coreError =
         accountsError ||
         billsError ||
@@ -286,7 +292,9 @@ export const useStore = create<StoreState>((set, get) => ({
         privateMonthAmountsError ||
         privateMonthLocksError ||
         privateMonthAnomaliesError ||
-        incomesError;
+        incomesError ||
+        fatalSharedSnapErr ||
+        fatalPrivateSnapErr;
 
       if (coreError) {
         console.error('loadCloud core query error:', coreError);
@@ -344,15 +352,17 @@ export const useStore = create<StoreState>((set, get) => ({
         householdProfiles: !profilesError && Array.isArray(profiles) ? profiles.map(p => ({
           id: p.id, email: p.email, role: p.role, share_private_economy: p.share_private_economy, person_account_id: p.person_account_id
         })) : (prevState.householdProfiles || []),
-        settings: settings ? { 
-          showSummary: settings.show_summary, 
-          showSwishSummary: settings.show_swish_summary,
-          showTransferSummary: settings.show_transfer_summary,
-          enableManagementButtons: settings.enable_management_buttons,
-          reminderDay: settings.reminder_day, 
-          showTopTotal: settings.show_top_total,
-          showPrivateTopTotal: settings.show_private_top_total
-        } : { showSummary: true },
+        settings: settingsError
+          ? prevState.settings
+          : settings ? { 
+              showSummary: settings.show_summary, 
+              showSwishSummary: settings.show_swish_summary,
+              showTransferSummary: settings.show_transfer_summary,
+              enableManagementButtons: settings.enable_management_buttons,
+              reminderDay: settings.reminder_day, 
+              showTopTotal: settings.show_top_total,
+              showPrivateTopTotal: settings.show_private_top_total
+            } : { showSummary: true },
         incomes: Array.isArray(incomesData) ? incomesData.map((i: { id: string, user_id: string, name: string, amount: string | number, type: 'fixed' | 'variable', pay_date?: string, include_in_proportional_split?: boolean }) => ({ id: i.id, userId: i.user_id, name: i.name, amount: Number(i.amount), type: i.type, payDate: i.pay_date, includeInProportionalSplit: i.include_in_proportional_split !== false })) : []
       };
 
@@ -530,7 +540,9 @@ export const useStore = create<StoreState>((set, get) => ({
       return false;
     }
 
-    const coreErr = mbaErr || mhpErr || mcaErr || pmaErr || pmlErr || pmAnomErr;
+    const fatalSharedSnapErr = sharedSnapErr && !isOptionalTableMissingError(sharedSnapErr) ? sharedSnapErr : null;
+    const fatalPrivSnapErr = privSnapErr && !isOptionalTableMissingError(privSnapErr) ? privSnapErr : null;
+    const coreErr = mbaErr || mhpErr || mcaErr || pmaErr || pmlErr || pmAnomErr || fatalSharedSnapErr || fatalPrivSnapErr;
     if (coreErr) {
       console.error('loadYear error:', coreErr);
       toast.error(`Kunde inte hämta data för ${year}.`, { id: `load-year-err-${year}` });
@@ -669,16 +681,34 @@ export const useStore = create<StoreState>((set, get) => ({
     const prevAmort = monthData.billAmortization?.[billId];
     const prevInterest = monthData.billInterest?.[billId];
     const prevFee = monthData.billFee?.[billId];
+    const prevSnapshot = monthData.lockSnapshot;
+    const hasPartialLock = hasActiveSharedLock(monthData.handledPayments);
 
-    set({ state: { ...state, months: { ...state.months, [monthId]: { ...monthData, 
+    const updatedMonthBase: MonthData = {
+      ...monthData,
       billAmounts: { ...monthData.billAmounts, [billId]: validatedAmount },
-      billAmortization: { ...(monthData.billAmortization||{}), [billId]: amort },
-      billInterest: { ...(monthData.billInterest||{}), [billId]: interest },
-      billFee: { ...(monthData.billFee||{}), [billId]: fee }
-    } } } });
+      billAmortization: { ...(monthData.billAmortization || {}), [billId]: amort },
+      billInterest: { ...(monthData.billInterest || {}), [billId]: interest },
+      billFee: { ...(monthData.billFee || {}), [billId]: fee }
+    };
+    const nextStateBase: AppState = {
+      ...state,
+      months: { ...state.months, [monthId]: updatedMonthBase }
+    };
+    // SE-107 (partiell låsning): Om en annan delbetalning i månaden redan är låst, uppdatera snapshoten så olåsta kontons ändringar aldrig döljs av en inaktuell snapshot
+    const refreshedSnapshot = hasPartialLock ? createSharedMonthSnapshot(nextStateBase, monthId) : prevSnapshot;
+    const nextState: AppState = {
+      ...nextStateBase,
+      months: {
+        ...nextStateBase.months,
+        [monthId]: { ...updatedMonthBase, lockSnapshot: refreshedSnapshot }
+      }
+    };
+
+    set({ state: nextState });
     if (get().isDemoMode) return;
     if (householdId) {
-      await safeDb(
+      const { error } = await safeDb(
         supabase.from('month_bill_amounts').upsert({ household_id: householdId, month_id: monthId, bill_id: billId, amount: validatedAmount, amortization: amort, interest: interest, fee: fee }, { onConflict: 'household_id,month_id,bill_id' }),
         () => {
           const latest = get().state;
@@ -701,23 +731,42 @@ export const useStore = create<StoreState>((set, get) => ({
           if (prevFee !== undefined) nextFee[billId] = prevFee;
           else delete nextFee[billId];
 
-          set({
-            state: {
-              ...latest,
-              months: {
-                ...latest.months,
-                [monthId]: {
-                  ...latestMonth,
-                  billAmounts: nextBillAmounts,
-                  billAmortization: nextAmort,
-                  billInterest: nextInterest,
-                  billFee: nextFee
-                }
-              }
-            }
-          });
+          const rolledMonth: MonthData = {
+            ...latestMonth,
+            billAmounts: nextBillAmounts,
+            billAmortization: nextAmort,
+            billInterest: nextInterest,
+            billFee: nextFee
+          };
+          const rolledState: AppState = {
+            ...latest,
+            months: { ...latest.months, [monthId]: rolledMonth }
+          };
+          rolledMonth.lockSnapshot = hasActiveSharedLock(rolledMonth.handledPayments)
+            ? createSharedMonthSnapshot(rolledState, monthId)
+            : prevSnapshot;
+
+          set({ state: rolledState });
         }
       );
+      if (error) return;
+
+      if (hasPartialLock && refreshedSnapshot) {
+        const { error: snapErr } = await supabase.from('month_lock_snapshots').upsert(
+          {
+            household_id: householdId,
+            month_id: monthId,
+            snapshot_version: refreshedSnapshot.version,
+            snapshot_data: refreshedSnapshot,
+            locked_by: get().userId
+          },
+          { onConflict: 'household_id,month_id' }
+        );
+        if (snapErr && !isOptionalTableMissingError(snapErr)) {
+          Sentry.captureException(new Error(snapErr.message || 'Failed to update partial lock snapshot'));
+          toast.error('Månadsunderlaget kunde inte synkas till lås-snapshot. Försök igen.');
+        }
+      }
     }
   },
 
@@ -942,7 +991,14 @@ export const useStore = create<StoreState>((set, get) => ({
 
     state.bills.forEach(bill => {
       if (bill.isArchived || lockedAccounts.has(bill.accountId)) return;
-      if (!isBillActiveInMonth(bill, monthId)) return;
+      if (!isBillActiveInMonth(bill, monthId) || !isBillScheduledInMonth(bill, monthId)) return;
+      // Kopiera inte 0 kr från föregående månad om räkningen varken var aktiv/schemalagd eller hade ett explicit belopp där
+      if (
+        !hasExplicitBillAmount(prevMonth, bill.id) &&
+        (!isBillActiveInMonth(bill, prevMonthId, prevMonth) || !isBillScheduledInMonth(bill, prevMonthId))
+      ) {
+        return;
+      }
 
       const amt = resolveBillAmount(bill, prevMonthId, prevMonth);
       const loan = bill.isLoan
@@ -1008,9 +1064,29 @@ export const useStore = create<StoreState>((set, get) => ({
 
     const nextHandled = { ...handled, [paymentId]: newStatus };
     const stillLocked = hasActiveSharedLock(nextHandled);
+    // SE-107: Vid varje ny låsning (inkl. steg 2 efter partiell låsning) fångas en färsk månadssnapshot
     const nextSnapshot = stillLocked
-      ? (prevSnapshot || createSharedMonthSnapshot(state, monthId))
+      ? (newStatus || !prevSnapshot ? createSharedMonthSnapshot(state, monthId) : prevSnapshot)
       : undefined;
+
+    const rollbackLockState = () => {
+      const latest = get().state;
+      const latestMonth = latest.months[monthId];
+      if (!latestMonth) return;
+      set({
+        state: {
+          ...latest,
+          months: {
+            ...latest.months,
+            [monthId]: {
+              ...latestMonth,
+              handledPayments: { ...(latestMonth.handledPayments || {}), [paymentId]: prevStatus },
+              lockSnapshot: prevSnapshot
+            }
+          }
+        }
+      });
+    };
 
     set({
       state: {
@@ -1030,29 +1106,12 @@ export const useStore = create<StoreState>((set, get) => ({
     if (householdId) {
       const { error } = await safeDb(
         supabase.from('month_handled_payments').upsert({ household_id: householdId, month_id: monthId, payment_id: paymentId, is_handled: newStatus }, { onConflict: 'household_id,month_id,payment_id' }),
-        () => {
-          const latest = get().state;
-          const latestMonth = latest.months[monthId];
-          if (!latestMonth) return;
-          set({
-            state: {
-              ...latest,
-              months: {
-                ...latest.months,
-                [monthId]: {
-                  ...latestMonth,
-                  handledPayments: { ...(latestMonth.handledPayments || {}), [paymentId]: prevStatus },
-                  lockSnapshot: prevSnapshot
-                }
-              }
-            }
-          });
-        }
+        rollbackLockState
       );
       if (error) return;
 
       // SE-107: Spara eller ta bort månadssnapshots vid låsning / fullständig upplåsning
-      if (stillLocked && !prevSnapshot && nextSnapshot) {
+      if (stillLocked && nextSnapshot && (newStatus || !prevSnapshot)) {
         const { error: snapErr } = await supabase.from('month_lock_snapshots').upsert(
           {
             household_id: householdId,
@@ -1064,7 +1123,10 @@ export const useStore = create<StoreState>((set, get) => ({
           { onConflict: 'household_id,month_id' }
         );
         if (snapErr && !isOptionalTableMissingError(snapErr)) {
-          console.error('Failed to persist month_lock_snapshots:', snapErr);
+          Sentry.captureException(new Error(snapErr.message || 'Failed to persist month_lock_snapshots'));
+          toast.error('Kunde inte spara månadssnapshot. Låsningen rullades tillbaka.');
+          rollbackLockState();
+          await supabase.from('month_handled_payments').upsert({ household_id: householdId, month_id: monthId, payment_id: paymentId, is_handled: prevStatus }, { onConflict: 'household_id,month_id,payment_id' });
         }
       } else if (!stillLocked && prevSnapshot) {
         const { error: delErr } = await supabase
@@ -1073,7 +1135,10 @@ export const useStore = create<StoreState>((set, get) => ({
           .eq('household_id', householdId)
           .eq('month_id', monthId);
         if (delErr && !isOptionalTableMissingError(delErr)) {
-          console.error('Failed to clear month_lock_snapshots:', delErr);
+          Sentry.captureException(new Error(delErr.message || 'Failed to clear month_lock_snapshots'));
+          toast.error('Kunde inte rensa månadssnapshot vid upplåsning. Försök igen.');
+          rollbackLockState();
+          await supabase.from('month_handled_payments').upsert({ household_id: householdId, month_id: monthId, payment_id: paymentId, is_handled: prevStatus }, { onConflict: 'household_id,month_id,payment_id' });
         }
       }
     }
@@ -1159,7 +1224,23 @@ export const useStore = create<StoreState>((set, get) => ({
           .eq('household_id', householdId)
           .eq('month_id', monthId);
         if (delErr && !isOptionalTableMissingError(delErr)) {
-          console.error('Failed to clear month_lock_snapshots on unlock:', delErr);
+          Sentry.captureException(new Error(delErr.message || 'Failed to clear month_lock_snapshots on unlock'));
+          toast.error('Kunde inte rensa månadssnapshot vid upplåsning. Försök igen.');
+          const latest = get().state;
+          const latestMonth = latest.months[monthId];
+          if (latestMonth) {
+            set({
+              state: {
+                ...latest,
+                months: {
+                  ...latest.months,
+                  [monthId]: { ...latestMonth, handledPayments: prevHandled, lockSnapshot: prevSnapshot }
+                }
+              }
+            });
+          }
+          const revertUpdates = unhandledPayments.map(pid => ({ household_id: householdId, month_id: monthId, payment_id: pid, is_handled: true }));
+          await supabase.from('month_handled_payments').upsert(revertUpdates, { onConflict: 'household_id,month_id,payment_id' });
         }
       }
     }
@@ -1440,7 +1521,13 @@ export const useStore = create<StoreState>((set, get) => ({
 
     (state.privateBills || []).forEach(bill => {
       if (bill.userId !== activeUserId || bill.isArchived) return;
-      if (!isBillActiveInMonth(bill, monthId)) return;
+      if (!isBillActiveInMonth(bill, monthId) || !isBillScheduledInMonth(bill, monthId)) return;
+      if (
+        !hasExplicitBillAmount(prevMonth, bill.id) &&
+        (!isBillActiveInMonth(bill, prevMonthId, prevMonth) || !isBillScheduledInMonth(bill, prevMonthId))
+      ) {
+        return;
+      }
 
       const amt = resolveBillAmount(bill, prevMonthId, prevMonth);
       const loan = bill.isLoan
@@ -1560,27 +1647,29 @@ export const useStore = create<StoreState>((set, get) => ({
     });
     if (isDemoMode) return;
     if (householdId && userId) {
-      const { error } = await safeDb(
-        supabase.from('private_month_locks').upsert({ household_id: householdId, user_id: userId, month_id: monthId, is_locked: newStatus }, { onConflict: 'household_id,user_id,month_id' }),
-        () => {
-          const latest = get().state;
-          const latestPM = latest.privateMonths?.[monthId];
-          if (!latestPM) return;
-          set({
-            state: {
-              ...latest,
-              privateMonths: {
-                ...(latest.privateMonths || {}),
-                [monthId]: {
-                  ...latestPM,
-                  isLocked: prevIsLocked,
-                  lockedByUser: prevLockedByUser,
-                  lockSnapshotsByUser: prevSnapshotsByUser
-                }
+      const rollbackPrivateLock = () => {
+        const latest = get().state;
+        const latestPM = latest.privateMonths?.[monthId];
+        if (!latestPM) return;
+        set({
+          state: {
+            ...latest,
+            privateMonths: {
+              ...(latest.privateMonths || {}),
+              [monthId]: {
+                ...latestPM,
+                isLocked: prevIsLocked,
+                lockedByUser: prevLockedByUser,
+                lockSnapshotsByUser: prevSnapshotsByUser
               }
             }
-          });
-        }
+          }
+        });
+      };
+
+      const { error } = await safeDb(
+        supabase.from('private_month_locks').upsert({ household_id: householdId, user_id: userId, month_id: monthId, is_locked: newStatus }, { onConflict: 'household_id,user_id,month_id' }),
+        rollbackPrivateLock
       );
       if (error) return;
 
@@ -1597,7 +1686,10 @@ export const useStore = create<StoreState>((set, get) => ({
           { onConflict: 'household_id,user_id,month_id' }
         );
         if (snapErr && !isOptionalTableMissingError(snapErr)) {
-          console.error('Failed to persist private_month_lock_snapshots:', snapErr);
+          Sentry.captureException(new Error(snapErr.message || 'Failed to persist private_month_lock_snapshots'));
+          toast.error('Kunde inte spara privat månadssnapshot. Låsningen rullades tillbaka.');
+          rollbackPrivateLock();
+          await supabase.from('private_month_locks').upsert({ household_id: householdId, user_id: userId, month_id: monthId, is_locked: prevStatus }, { onConflict: 'household_id,user_id,month_id' });
         }
       } else if (!newStatus) {
         const { error: delErr } = await supabase
@@ -1607,7 +1699,10 @@ export const useStore = create<StoreState>((set, get) => ({
           .eq('user_id', userId)
           .eq('month_id', monthId);
         if (delErr && !isOptionalTableMissingError(delErr)) {
-          console.error('Failed to clear private_month_lock_snapshots:', delErr);
+          Sentry.captureException(new Error(delErr.message || 'Failed to clear private_month_lock_snapshots'));
+          toast.error('Kunde inte rensa privat månadssnapshot vid upplåsning. Försök igen.');
+          rollbackPrivateLock();
+          await supabase.from('private_month_locks').upsert({ household_id: householdId, user_id: userId, month_id: monthId, is_locked: prevStatus }, { onConflict: 'household_id,user_id,month_id' });
         }
       }
     }

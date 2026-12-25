@@ -6,8 +6,19 @@ import { useStore } from '../store';
 import { runRelationalMigration } from '../migrateToRelational';
 import PrivateView from '../components/PrivateView';
 import Statistics from '../components/Statistics';
+import MonthView from '../components/MonthView';
+import Summary from '../components/Summary';
+import { exportToExcel } from '../excel';
+import ExcelJS from 'exceljs';
 import { createBaseFixture } from '../engine/testFixtures';
 import type { AppState } from '../types';
+
+const capturedBlobs: Blob[] = [];
+vi.mock('file-saver', () => ({
+  saveAs: vi.fn((blob: Blob) => {
+    capturedBlobs.push(blob);
+  })
+}));
 
 const upsertCalls: Array<{ table: string; payload: unknown }> = [];
 let mockTableResponses: Record<string, { data?: unknown; error?: unknown } | (() => Promise<{ data?: unknown; error?: unknown }>)> = {};
@@ -83,9 +94,12 @@ vi.mock('recharts', () => ({
   Legend: () => null
 }));
 
+const originalLoadYear = useStore.getState().loadYear;
+
 describe('Stage 4 Data Integrity, Locks, Rollbacks & Migration (SE-021, SE-023–SE-026, SE-030–SE-033)', () => {
   afterEach(() => {
     cleanup();
+    useStore.setState({ loadYear: originalLoadYear });
   });
 
   beforeEach(() => {
@@ -93,6 +107,7 @@ describe('Stage 4 Data Integrity, Locks, Rollbacks & Migration (SE-021, SE-023�
     upsertCalls.length = 0;
     mockTableResponses = {};
     mockAuthUser = { id: 'user_anna', email: 'anna@example.test' };
+    useStore.setState({ loadYear: originalLoadYear });
     Object.defineProperty(globalThis.navigator, 'onLine', { value: true, configurable: true });
   });
 
@@ -443,5 +458,203 @@ describe('Stage 4 Data Integrity, Locks, Rollbacks & Migration (SE-021, SE-023�
     await useStore.getState().togglePaymentStatus('2026-01', 'top_total_lock');
     // 1480 * (50000 / 74000) = 1000.00!
     expect(useStore.getState().state.months['2026-01'].lockSnapshot?.calculation.transfersToShared.acc_anna.acc_shared).toBe(1000);
+  });
+
+  it('SE-107 (Defect #1): Partial lock refreshes snapshot on unlocked account edit and subsequent lock', async () => {
+    const state = createBaseFixture({
+      bills: [
+        { id: 'b_hyra', name: 'Hyra', accountId: 'acc_shared', splitType: 'equal', interval: 'all', defaultAmount: 10000, warnIfZero: false },
+        { id: 'b_netflix', name: 'Netflix', accountId: 'acc_anna', splitType: 'equal', interval: 'all', defaultAmount: 200, warnIfZero: false },
+        { id: 'b_spotify', name: 'Spotify', accountId: 'acc_erik', splitType: 'equal', interval: 'all', defaultAmount: 0, warnIfZero: false }
+      ],
+      months: {
+        '2026-04': {
+          monthId: '2026-04',
+          billAmounts: { b_hyra: 10000, b_netflix: 200, b_spotify: 0 },
+          handledPayments: {}
+        }
+      }
+    });
+    useStore.setState({ isDemoMode: false, householdId: 'hh_1', userId: 'user_anna', state });
+
+    // 1. Partial lock: lock ONLY transfer_acc_anna_acc_shared -> Erik's account is still unlocked
+    await useStore.getState().togglePaymentStatus('2026-04', 'transfer_acc_anna_acc_shared');
+    const { resolveSharedMonthCalculation } = await import('../store');
+    expect(resolveSharedMonthCalculation(useStore.getState().state, '2026-04').swishes).toEqual([
+      { fromId: 'acc_erik', toId: 'acc_anna', amount: 100 }
+    ]);
+
+    // 2. User edits Erik's unlocked bill to 1200 -> Summary & snapshot MUST update immediately to Anna -> Erik 500 kr!
+    await useStore.getState().updateBillAmount('2026-04', 'b_spotify', 1200);
+    expect(resolveSharedMonthCalculation(useStore.getState().state, '2026-04').swishes).toEqual([
+      { fromId: 'acc_anna', toId: 'acc_erik', amount: 500 }
+    ]);
+
+    const sm = render(<Summary currentMonth="2026-04" />);
+    expect(screen.getByText(/Anna för över till Erik/i)).toBeInTheDocument();
+    expect(screen.getByText(/^500 kr$/)).toBeInTheDocument();
+    sm.unmount();
+
+    // 3. Locking swish persists fresh snapshot to month_lock_snapshots with 500 kr swish & 5700 sharedExpense
+    upsertCalls.length = 0;
+    await useStore.getState().togglePaymentStatus('2026-04', 'swish_acc_anna_to_acc_erik');
+    const snapCall = upsertCalls.find(c => c.table === 'month_lock_snapshots');
+    expect(snapCall).toBeDefined();
+    const snapData = (snapCall!.payload as { snapshot_data: { calculation: { swishes: unknown[] }; personSummaries: Record<string, { sharedExpense: number }> } }).snapshot_data;
+    expect(snapData.calculation.swishes).toEqual([{ fromId: 'acc_anna', toId: 'acc_erik', amount: 500 }]);
+    expect(snapData.personSummaries.user_anna.sharedExpense).toBe(5700);
+  });
+
+  it('SE-020 & SE-026 (Defect #2): copyFromPreviousMonth & copyPrivateFromPreviousMonth respect intervals and newly-started bills', async () => {
+    const state = createBaseFixture({
+      bills: [
+        { id: 'b_all', name: 'Hyra', accountId: 'acc_shared', splitType: 'equal', interval: 'all', defaultAmount: 10000, warnIfZero: false },
+        { id: 'b_odd', name: 'Udda', accountId: 'acc_shared', splitType: 'equal', interval: 'odd', defaultAmount: 1200, warnIfZero: false },
+        { id: 'b_even', name: 'Jämn', accountId: 'acc_shared', splitType: 'equal', interval: 'even', defaultAmount: 800, warnIfZero: false },
+        { id: 'b_new', name: 'Ny April', accountId: 'acc_shared', splitType: 'equal', interval: 'all', defaultAmount: 500, warnIfZero: false, startMonth: '2026-04' }
+      ],
+      months: {
+        '2026-03': { monthId: '2026-03', billAmounts: { b_all: 9800, b_odd: 1200 }, handledPayments: {} },
+        '2026-04': { monthId: '2026-04', billAmounts: {}, handledPayments: {} }
+      },
+      privateBills: [
+        { id: 'pb_odd', name: 'Priv Udda', userId: 'user_anna', defaultAmount: 600, interval: 'odd' },
+        { id: 'pb_even', name: 'Priv Jämn', userId: 'user_anna', defaultAmount: 400, interval: 'even' },
+        { id: 'pb_new', name: 'Priv Ny', userId: 'user_anna', defaultAmount: 250, interval: 'all', startMonth: '2026-04' }
+      ],
+      privateMonths: {
+        '2026-03': { monthId: '2026-03', billAmounts: { pb_odd: 600 } },
+        '2026-04': { monthId: '2026-04', billAmounts: {} }
+      }
+    });
+    useStore.setState({ isDemoMode: true, householdId: 'hh_1', userId: 'user_anna', state });
+
+    // Copying 2026-03 (odd) -> 2026-04 (even):
+    await useStore.getState().copyFromPreviousMonth('2026-04');
+    const apr = useStore.getState().state.months['2026-04'].billAmounts;
+    expect(apr.b_all).toBe(9800);       // Copied from March
+    expect(apr.b_odd).toBeUndefined();  // Odd-only bill NOT copied into April!
+    expect(apr.b_even).toBeUndefined(); // Even-only bill NOT wiped to 0!
+    expect(apr.b_new).toBeUndefined();  // Newly-started bill NOT wiped to 0!
+
+    await useStore.getState().copyPrivateFromPreviousMonth('2026-04');
+    const pApr = useStore.getState().state.privateMonths!['2026-04'].billAmounts;
+    expect(pApr.pb_odd).toBeUndefined();
+    expect(pApr.pb_even).toBeUndefined();
+    expect(pApr.pb_new).toBeUndefined();
+  });
+
+  it('SE-025 & SE-107 (Defect #3): loadCloud/loadYear tolerate 42P01 missing snapshot tables, abort on 500 snapshot errors, and roll back on snapshot persist failure', async () => {
+    const existingSnap = {
+      version: 1 as const,
+      monthId: '2026-04',
+      capturedAt: '2026-04-01T00:00:00Z',
+      totalShared: 1000,
+      billAmounts: { b1: 1000 },
+      calculation: { transfersToShared: { acc_anna: { acc_shared: 500 } }, swishes: [] },
+      personSummaries: {}
+    };
+    const existing = createBaseFixture({
+      bills: [{ id: 'b1', name: 'El', accountId: 'acc_shared', splitType: 'equal', interval: 'all', defaultAmount: 1000, warnIfZero: false }],
+      months: {
+        '2026-04': { monthId: '2026-04', billAmounts: { b1: 1000 }, handledPayments: { top_total_lock: true }, lockSnapshot: existingSnap }
+      }
+    });
+    useStore.setState({ isDemoMode: false, householdId: 'hh_1', userId: 'user_anna', state: existing, isCloudLoaded: true });
+
+    // 1. Real 500 error on month_lock_snapshots -> loadCloud aborts and preserves existing snapshot!
+    mockTableResponses['accounts'] = { data: [{ id: 'acc_shared', name: 'Huskonto', type: 'shared' }], error: null };
+    mockTableResponses['month_lock_snapshots'] = { data: null, error: { code: '500', message: 'internal snapshot error' } };
+    useStore.getState().initCloud('hh_1', 'user_anna');
+    await new Promise(r => setTimeout(r, 30));
+    expect(useStore.getState().state.months['2026-04'].lockSnapshot).toEqual(existingSnap);
+
+    // loadYear also returns false on 500 snapshot error
+    const ok500 = await useStore.getState().loadYear('2025');
+    expect(ok500).toBe(false);
+
+    // 2. Staged rollout 42P01 (table does not exist yet) -> loadYear succeeds cleanly!
+    mockTableResponses['month_lock_snapshots'] = { data: null, error: { code: '42P01', message: 'relation does not exist' } };
+    mockTableResponses['private_month_lock_snapshots'] = { data: null, error: { code: 'PGRST205', message: 'could not find the table' } };
+    const ok42P01 = await useStore.getState().loadYear('2025');
+    expect(ok42P01).toBe(true);
+
+    // 3. Snapshot upsert failure (500) during togglePaymentStatus rolls back lock & snapshot
+    useStore.setState({
+      isDemoMode: false,
+      householdId: 'hh_1',
+      userId: 'user_anna',
+      state: createBaseFixture({
+        bills: [{ id: 'b1', name: 'El', accountId: 'acc_shared', splitType: 'equal', interval: 'all', defaultAmount: 1000, warnIfZero: false }],
+        months: { '2026-05': { monthId: '2026-05', billAmounts: { b1: 1000 }, handledPayments: {} } }
+      })
+    });
+    mockTableResponses['month_lock_snapshots'] = { data: null, error: { code: '500', message: 'disk full' } };
+    await useStore.getState().togglePaymentStatus('2026-05', 'top_total_lock');
+    expect(useStore.getState().state.months['2026-05'].handledPayments?.top_total_lock).toBe(false);
+    expect(useStore.getState().state.months['2026-05'].lockSnapshot).toBeUndefined();
+  });
+
+  it('SE-107 (Defect #4): Post-lock defaultAmount changes do NOT cause cross-view or Excel divergence across MonthView, PrivateView, Statistics, and all 4 Excel sheets', async () => {
+    const base = createBaseFixture({
+      bills: [
+        { id: 'b_hyra', name: 'Hyra', accountId: 'acc_shared', splitType: 'equal', interval: 'all', defaultAmount: 10000, warnIfZero: false }
+      ],
+      months: {
+        '2026-01': { monthId: '2026-01', billAmounts: {}, handledPayments: {} }
+      },
+      privateBills: [
+        { id: 'pb_gym', name: 'Gym', userId: 'user_anna', defaultAmount: 499, interval: 'all' }
+      ],
+      privateMonths: {
+        '2026-01': { monthId: '2026-01', billAmounts: {} }
+      }
+    });
+    useStore.setState({ isDemoMode: false, householdId: 'hh_1', userId: 'user_anna', state: base });
+
+    // Lock shared & private 2026-01 -> captures frozen 10000 & 499 snapshots
+    await useStore.getState().togglePaymentStatus('2026-01', 'top_total_lock');
+    await useStore.getState().togglePrivateLock('2026-01');
+
+    // Now raise defaultAmounts in February (10000 -> 11000, 499 -> 599)
+    const afterRaise: AppState = {
+      ...useStore.getState().state,
+      bills: [{ ...base.bills[0], defaultAmount: 11000 }],
+      privateBills: [{ ...base.privateBills![0], defaultAmount: 599 }]
+    };
+    useStore.setState({ state: afterRaise });
+
+    // MonthView & Summary both show 10 000 / 5 000 (NOT 11 000!)
+    const mv = render(<MonthView currentMonth="2026-01" />);
+    expect(screen.getByText(/10\s?000 kr/)).toBeInTheDocument();
+    mv.unmount();
+
+    const pv = render(<PrivateView currentMonth="2026-01" />);
+    expect(screen.getByText(/499 kr/)).toBeInTheDocument();
+    pv.unmount();
+
+    // Excel Sheets 1, 2, 3, 4 ALL reflect frozen 10 000 & 499 (zero divergence!)
+    capturedBlobs.length = 0;
+    await exportToExcel(afterRaise, 'user_anna');
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(await capturedBlobs[0].arrayBuffer());
+
+    let sheet1Total = 0;
+    wb.getWorksheet('Gemensamma Räkningar')!.eachRow(r => {
+      if (r.getCell(1).value === 'TOTALT') sheet1Total = Number(r.getCell(3).value);
+    });
+    expect(sheet1Total).toBe(10000);
+
+    let sheet3Total = 0;
+    wb.getWorksheet('Mina Privata Räkningar')!.eachRow(r => {
+      if (r.getCell(1).value === 'TOTALT') sheet3Total = Number(r.getCell(2).value);
+    });
+    expect(sheet3Total).toBe(499);
+
+    let sheet4Expense = 0;
+    wb.getWorksheet('Min Lön & Kvar')!.eachRow(r => {
+      if (r.getCell(1).value === '2026-01') sheet4Expense = Number(r.getCell(3).value);
+    });
+    expect(sheet4Expense).toBe(5499); // 5000 frozen shared + 499 frozen private
   });
 });

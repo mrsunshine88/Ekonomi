@@ -4,8 +4,12 @@ import type { AppState, CalculationResult } from '../types';
 import { useAuth } from '../AuthContext';
 import { BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, LineChart, Line, LabelList } from 'recharts';
 import { exportToExcel } from '../excel';
-import { calculateLoanProgress, normalizeLoanBreakdown, resolveBillAmount } from '../engine/rules';
-import { isPrivateMonthLockedForUser } from '../engine/snapshots';
+import { calculateLoanProgress, normalizeLoanBreakdown } from '../engine/rules';
+import {
+  isPrivateMonthLockedForUser,
+  resolvePrivateBillAmountWithSnapshot,
+  resolveSharedBillAmountWithSnapshot
+} from '../engine/snapshots';
 
 import { useStore } from '../store';
 
@@ -111,15 +115,25 @@ export default function Statistics() {
     ? (state.privateBills || []).filter(b => b.userId === user?.id)
     : (state.bills || []).filter(b => validAccountIds.has(b.accountId));
 
-  // Inkludera räkningar som antingen inte är arkiverade eller har historiskt betalt belopp i någon låst månad (SE-027)
+  const resolveStatBillAmount = (
+    b: (typeof allCandidateBills)[number],
+    monthId: string
+  ): number => {
+    if (isPrivate) {
+      return user
+        ? resolvePrivateBillAmountWithSnapshot(b, monthId, state.privateMonths?.[monthId], user.id)
+        : 0;
+    }
+    return resolveSharedBillAmountWithSnapshot(b, monthId, state.months[monthId]);
+  };
+
+  // Inkludera räkningar som antingen inte är arkiverade eller har historiskt betalt belopp i någon låst månad (SE-027, SE-107)
   const relevantBills = allCandidateBills.filter(
-    b => !b.isArchived || sortedMonths.some(mId => resolveBillAmount(b, mId, rawMonthsObj[mId]) > 0)
+    b => !b.isArchived || sortedMonths.some(mId => resolveStatBillAmount(b, mId) > 0)
   );
 
   // 1. Time Series Data (for Bar & Line charts) — prefixade nycklar förhindrar kollision med "Total" / kontonamn (SE-028)
   const timeData = sortedMonths.map(monthId => {
-    const m = rawMonthsObj[monthId];
-    
     const accountTotals: Record<string, number> = {};
     if (!isPrivate) {
       (state.accounts || []).forEach(acc => { accountTotals[`acc_${acc.id}`] = 0; });
@@ -131,7 +145,7 @@ export default function Statistics() {
     const billTotals: Record<string, number> = {};
     
     relevantBills.forEach(b => {
-      const amt = resolveBillAmount(b, monthId, m);
+      const amt = resolveStatBillAmount(b, monthId);
       if (amt <= 0) return;
       if (!isPrivate && 'accountId' in b) {
         const key = `acc_${b.accountId}`;
@@ -178,9 +192,8 @@ export default function Statistics() {
   
   if (sortedMonths.length > 0) {
     const lastMonthId = sortedMonths[sortedMonths.length - 1];
-    const lastMonth = rawMonthsObj[lastMonthId];
     relevantBills.forEach(b => {
-      const amt = resolveBillAmount(b, lastMonthId, lastMonth);
+      const amt = resolveStatBillAmount(b, lastMonthId);
       if (amt > 0) {
           totalActiveBillsCount++;
           if (amt > highestBill.amount) highestBill = { name: b.name, amount: amt };
@@ -195,7 +208,7 @@ export default function Statistics() {
     let min = Infinity;
     let max = -Infinity;
     sortedMonths.forEach(mId => {
-      const amt = resolveBillAmount(b, mId, rawMonthsObj[mId]);
+      const amt = resolveStatBillAmount(b, mId);
       if (amt > 0) { 
         if (amt < min) min = amt;
         if (amt > max) max = amt;
@@ -208,7 +221,7 @@ export default function Statistics() {
   // Calculate Movers
   const diffs = relevantBills.map(b => {
     const paidHistory = sortedMonths
-      .map(mId => resolveBillAmount(b, mId, rawMonthsObj[mId]))
+      .map(mId => resolveStatBillAmount(b, mId))
       .filter(amt => amt > 0); 
     
     if (paidHistory.length >= 2) {
@@ -271,7 +284,7 @@ export default function Statistics() {
     let paidSoFar = 0;
     sortedMonths.forEach(monthId => {
       const m = rawMonthsObj[monthId];
-      const amount = resolveBillAmount(loan, monthId, m);
+      const amount = resolveStatBillAmount(loan, monthId);
       if (amount <= 0) return;
       const rawAmort = m?.billAmortization?.[loan.id];
       const normalized = normalizeLoanBreakdown(amount, rawAmort, loan.fixedFee);

@@ -2,7 +2,10 @@ import * as ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
 import type { AppState, Profile } from './types';
 import { resolveSharedMonthCalculation, resolvePersonSummaryWithSnapshot } from './store';
-import { resolveBillAmount } from './engine/rules';
+import {
+  resolvePrivateBillAmountWithSnapshot,
+  resolveSharedBillAmountWithSnapshot
+} from './engine/snapshots';
 import { sanitizeLocalStorageForGdpr } from './utils/gdprSanitizer';
 
 // Helper to style header row
@@ -80,11 +83,11 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
   
   const validAccountIds = new Set(state.accounts.map(a => a.id));
 
-  // Filtrera bort arkiverade räkningar som är 0 kr i samtliga exporterade månader samt okända konton (SE-020, SE-027)
+  // Filtrera bort arkiverade räkningar som är 0 kr i samtliga exporterade månader samt okända konton (SE-020, SE-027, SE-107)
   const exportableBills = state.bills.filter(
     b =>
       validAccountIds.has(b.accountId) &&
-      (!b.isArchived || sortedMonths.some(mId => resolveBillAmount(b, mId, state.months[mId]) > 0))
+      (!b.isArchived || sortedMonths.some(mId => resolveSharedBillAmountWithSnapshot(b, mId, state.months[mId]) > 0))
   );
 
   // Sort bills by account name so bills from the same account are grouped together
@@ -100,7 +103,7 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
     
     sortedMonths.forEach(monthId => {
       const monthData = state.months[monthId];
-      const amount = resolveBillAmount(bill, monthId, monthData);
+      const amount = resolveSharedBillAmountWithSnapshot(bill, monthId, monthData);
       rowData.push(amount);
     });
     
@@ -119,7 +122,7 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
     const monthData = state.months[monthId];
     let total = 0;
     exportableBills.forEach(bill => {
-      total += resolveBillAmount(bill, monthId, monthData);
+      total += resolveSharedBillAmountWithSnapshot(bill, monthId, monthData);
     });
     totalRowData1.push(total);
   });
@@ -209,7 +212,7 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
       const myPrivateBills = (state.privateBills || []).filter(
         b =>
           b.userId === userId &&
-          (!b.isArchived || privateMonths.some(mId => resolveBillAmount(b, mId, state.privateMonths![mId]) > 0))
+          (!b.isArchived || privateMonths.some(mId => resolvePrivateBillAmountWithSnapshot(b, mId, state.privateMonths![mId], userId) > 0))
       );
       if (myPrivateBills.length > 0) {
         const ws3 = wb.addWorksheet('Mina Privata Räkningar', {
@@ -225,7 +228,7 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
           const rowData: (string | number)[] = [bill.name];
           privateMonths.forEach(monthId => {
             const mData = state.privateMonths![monthId];
-            const amount = resolveBillAmount(bill, monthId, mData);
+            const amount = resolvePrivateBillAmountWithSnapshot(bill, monthId, mData, userId);
             rowData.push(amount);
           });
           
@@ -240,7 +243,7 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
           const mData = state.privateMonths![monthId];
           let total = 0;
           myPrivateBills.forEach(bill => {
-            total += resolveBillAmount(bill, monthId, mData);
+            total += resolvePrivateBillAmountWithSnapshot(bill, monthId, mData, userId);
           });
           totalRowData3.push(total);
         });
