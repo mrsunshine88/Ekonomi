@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { setupIsolatedNetwork } from './isolation';
 
 /**
  * E2E-tester för autentisering
@@ -104,6 +105,7 @@ async function mockCommonRestRoutes(
 
 test.describe('Autentisering', () => {
   test('Inloggningssidan visas korrekt', async ({ page }) => {
+    await setupIsolatedNetwork(page);
     await page.goto('/');
     // Ska visa login-formuläret
     await expect(page.getByText(/logga in|välkommen|smartekonomi/i).first()).toBeVisible();
@@ -113,36 +115,62 @@ test.describe('Autentisering', () => {
   });
 
   test('Fel lösenord ger felmeddelande', async ({ page }) => {
+    await setupIsolatedNetwork(page);
+    await page.route('**/auth/v1/token*', async (route) => {
+      await route.fulfill({
+        status: 400,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'invalid_grant', error_description: 'Invalid login credentials' }),
+      });
+    });
+
     await page.goto('/');
     await page.locator('input[type="email"]').fill('ingen@riktig.epost');
     await page.locator('input[type="password"]').fill('fel_lösenord_123');
     // Hitta och klicka på submit-knappen
     await page.locator('button[type="submit"]').click();
-    // Ska visa ett felmeddelande (inte krascha)
-    await expect(page.locator('body')).not.toContainText('Oops! Något gick fel'); // ErrorBoundary ska INTE triggas
+    // Ska visa ett tydligt felmeddelande och inte trigga ErrorBoundary
+    await expect(page.getByText('Fel e-postadress eller lösenord.')).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('body')).not.toContainText('Något gick fel!');
   });
 
   test('Lösenordsåterställning visar generiskt meddelande (säkert mönster)', async ({ page }) => {
+    await setupIsolatedNetwork(page);
+    let recoverEmail: string | null = null;
+    await page.route('**/auth/v1/recover*', async (route) => {
+      const body = route.request().postDataJSON() as { email?: string } | null;
+      recoverEmail = body?.email ?? null;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({}),
+      });
+    });
+
     await page.goto('/');
-    // Klicka på "Glömt lösenord"-länken
-    const forgotLink = page.getByText(/glömt|forgot/i);
-    if (await forgotLink.isVisible()) {
-      await forgotLink.click();
-      await page.locator('input[type="email"]').fill('test@example.com');
-      await page.locator('button[type="submit"]').click();
-      // Det nya säkra meddelandet ska visas (oavsett om kontot existerar eller ej)
-      await expect(page.getByText(/om e-postadressen finns/i)).toBeVisible({ timeout: 8000 });
-    }
+    const forgotLink = page.getByRole('button', { name: /glömt lösenord/i });
+    await expect(forgotLink).toBeVisible();
+    await forgotLink.click();
+    await page.locator('input[type="email"]').fill('test@example.com');
+    await page.locator('button[type="submit"]').click();
+
+    await expect.poll(() => recoverEmail, { timeout: 5000 }).toBe('test@example.com');
+    await expect(page.getByText(/om e-postadressen finns i systemet/i)).toBeVisible({ timeout: 5000 });
   });
 
   test('Demo-läge går att starta utan inloggning', async ({ page }) => {
+    await setupIsolatedNetwork(page, { loginDemoEnabled: true });
     await page.goto('/');
-    const demoButton = page.getByText(/demo|prova/i).first();
-    if (await demoButton.isVisible()) {
-      await demoButton.click();
-      // I Demo-läge ska en banner med "Demo" synas
-      await expect(page.getByText(/demo-läge|demo/i)).toBeVisible({ timeout: 5000 });
-    }
+    const demoButton = page.getByRole('button', { name: /demo|prova/i }).first();
+    await expect(demoButton).toBeVisible({ timeout: 5000 });
+    await demoButton.click();
+
+    // Verifiera både demo-bannern och att appens demodata/vyer faktiskt laddas utan krasch
+    const banner = page.locator('.demo-banner');
+    await expect(banner).toBeVisible({ timeout: 5000 });
+    await expect(banner.getByText('Demoläge aktivt.')).toBeVisible();
+    await expect(banner.getByRole('button', { name: 'Avsluta Demo' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Något gick fel!' })).toHaveCount(0);
   });
 });
 

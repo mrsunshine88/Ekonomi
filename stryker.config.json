@@ -1,0 +1,21 @@
+{
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "testRunner": "vitest",
+  "vitest": {
+    "configFile": "vitest.config.ts"
+  },
+  "checkers": [],
+  "mutate": [
+    "src/authHelpers.ts"
+  ],
+  "coverageAnalysis": "perTest",
+  "timeoutMS": 3000,
+  "timeoutFactor": 1.5,
+  "concurrency": 4,
+  "reporters": ["clear-text", "json"],
+  "thresholds": {
+    "high": 100,
+    "low": 95,
+    "break": 100
+  }
+}

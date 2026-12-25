@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { setupIsolatedNetwork } from './isolation';
 
 /**
  * E2E-tester för "dumma" inputs och edge cases
@@ -6,6 +7,16 @@ import { test, expect } from '@playwright/test';
  */
 
 test.describe('Robusthet & Edge Cases', () => {
+  test.beforeEach(async ({ page }) => {
+    await setupIsolatedNetwork(page);
+    await page.route('**/auth/v1/token*', (route) =>
+      route.fulfill({
+        status: 400,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'invalid_grant', error_description: 'Invalid login credentials' }),
+      })
+    );
+  });
 
   test('Sidan laddas på 5 sekunder (prestanda-kontroll)', async ({ page }) => {
     const start = Date.now();

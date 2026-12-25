@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { setupIsolatedNetwork } from './isolation';
 
 /**
  * E2E-tester för appens kärnfunktioner i Demo-läge
@@ -9,12 +10,12 @@ import { test, expect } from '@playwright/test';
 test.describe('App-navigering (Demo-läge)', () => {
 
   test.beforeEach(async ({ page }) => {
+    await setupIsolatedNetwork(page, { loginDemoEnabled: true });
     await page.goto('/');
-    // Försök starta demo-läge om knappen finns
-    const demoButton = page.getByText(/demo|prova/i).first();
-    if (await demoButton.isVisible({ timeout: 3000 })) {
-      await demoButton.click();
-    }
+    const demoButton = page.getByRole('button', { name: /demo|prova/i }).first();
+    await expect(demoButton).toBeVisible({ timeout: 5000 });
+    await demoButton.click();
+    await expect(page.locator('.demo-banner')).toBeVisible({ timeout: 5000 });
   });
 
   test('Appen laddar utan att krascha (ErrorBoundary triggas inte)', async ({ page }) => {
