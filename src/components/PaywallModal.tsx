@@ -18,19 +18,30 @@ export default function PaywallModal({ onClose }: PaywallModalProps) {
     setLoading(true);
     try {
       const { data: { session } } = await supabase.auth.getSession();
-      
+      if (!session?.access_token) {
+        throw new Error('Din session har gått ut. Ladda om sidan och logga in igen.');
+      }
+
       const res = await fetch('/api/create-checkout', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
           householdId,
-          customerEmail: session?.user?.email
-        })
+          customerEmail: session.user?.email,
+        }),
       });
-      
+
       const data = await res.json();
-      if (data.error) throw new Error(data.error);
-      
+      if (!res.ok || data.error) {
+        throw new Error(data.error || 'Kunde inte starta betalning.');
+      }
+      if (!data.url) {
+        throw new Error('Saknar giltig betalningslänk från servern.');
+      }
+
       // Redirect to Stripe
       window.location.href = data.url;
     } catch (e: unknown) {

@@ -2,6 +2,7 @@ import * as ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
 import type { AppState, Profile } from './types';
 import { calculateMonth } from './store';
+import { sanitizeLocalStorageForGdpr } from './utils/gdprSanitizer';
 
 // Helper to style header row
 const styleHeaderRow = (row: ExcelJS.Row) => {
@@ -411,9 +412,10 @@ export const exportGDPRDataToExcel = async (data: GDPRData) => {
     });
   }
 
-  // LocalStorage
+  // LocalStorage (försvar på djupet: sanera alltid även här så auth-tokens aldrig kan läcka, SE-038)
   if (localStorageData) {
-    Object.entries(localStorageData).forEach(([key, value]) => {
+    const safeLocalStorage = sanitizeLocalStorageForGdpr(localStorageData);
+    Object.entries(safeLocalStorage).forEach(([key, value]) => {
       ws1.addRow(['LocalStorage', key, String(value)]);
     });
   }

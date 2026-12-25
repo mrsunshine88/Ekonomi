@@ -1,14 +1,10 @@
 import { createClient } from '@supabase/supabase-js';
 import Stripe from 'stripe';
+import { authenticateRequest, verifyHouseholdMembership } from './_auth.js';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method Not Allowed' });
-  }
-
-  const { householdId, customerEmail } = req.body;
-  if (!householdId) {
-    return res.status(400).json({ error: 'Missing householdId' });
   }
 
   const supabaseUrl = process.env.VITE_SUPABASE_URL;
@@ -19,6 +15,23 @@ export default async function handler(req, res) {
   }
 
   const supabase = createClient(supabaseUrl, supabaseServiceKey);
+
+  // 1. Verifiera Supabase JWT (SE-002)
+  const auth = await authenticateRequest(supabase, req);
+  if (!auth.ok) {
+    return res.status(auth.status).json({ error: auth.error });
+  }
+
+  const householdId = req.body && typeof req.body === 'object' ? req.body.householdId : null;
+  if (!householdId) {
+    return res.status(400).json({ error: 'Missing householdId' });
+  }
+
+  // 2. Verifiera hushållsmedlemskap (förhindrar IDOR)
+  const membership = await verifyHouseholdMembership(supabase, auth.user.id, householdId);
+  if (!membership.ok) {
+    return res.status(membership.status).json({ error: membership.error });
+  }
 
   try {
     // Fetch Stripe secrets from the hidden admin_secrets table
@@ -31,8 +44,8 @@ export default async function handler(req, res) {
       return res.status(500).json({ error: 'Stripe is not configured in Admin Dashboard.' });
     }
 
-    const stripeSecret = secrets.find(s => s.key === 'STRIPE_SECRET_KEY')?.value;
-    const priceId = secrets.find(s => s.key === 'STRIPE_PRICE_ID')?.value;
+    const stripeSecret = secrets.find((s) => s.key === 'STRIPE_SECRET_KEY')?.value;
+    const priceId = secrets.find((s) => s.key === 'STRIPE_PRICE_ID')?.value;
 
     if (!stripeSecret || !priceId) {
       return res.status(500).json({ error: 'Incomplete Stripe configuration.' });
@@ -40,12 +53,11 @@ export default async function handler(req, res) {
 
     const stripe = new Stripe(stripeSecret, { apiVersion: '2023-10-16' });
 
-    // Determine the host for success/cancel URLs
     const host = req.headers.host || 'localhost:5173';
     const protocol = host.includes('localhost') ? 'http' : 'https';
     const origin = `${protocol}://${host}`;
 
-    // Create Stripe checkout session
+    // Använd alltid verifierad e-postadress från auth.user (aldrig obetrodd customerEmail)
     const session = await stripe.checkout.sessions.create({
       payment_method_types: ['card'],
       line_items: [
@@ -57,19 +69,19 @@ export default async function handler(req, res) {
       mode: 'subscription',
       success_url: `${origin}?session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${origin}`,
-      customer_email: customerEmail || undefined,
-      client_reference_id: householdId, // Pass household ID so we know who paid in the webhook
+      customer_email: auth.user.email || undefined,
+      client_reference_id: householdId,
       subscription_data: {
         trial_period_days: 14,
       },
       metadata: {
-        household_id: householdId
-      }
+        household_id: householdId,
+      },
     });
 
-    res.status(200).json({ url: session.url });
+    return res.status(200).json({ url: session.url });
   } catch (error) {
     console.error('Stripe Checkout Error:', error);
-    res.status(500).json({ error: error.message });
+    return res.status(500).json({ error: 'Kunde inte starta betalningssessionen.' });
   }
 }

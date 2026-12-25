@@ -5,6 +5,7 @@ import { supabase } from '../supabase';
 export default function TermsModal() {
   const { acceptTos, tosAccepted, user } = useAuth();
   const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [checkedTos, setCheckedTos] = useState(false);
   const [checkedPrivacy, setCheckedPrivacy] = useState(false);
   const [activeTab, setActiveTab] = useState<'tos' | 'privacy'>('tos');
@@ -26,9 +27,13 @@ export default function TermsModal() {
   if (!user || tosAccepted) return null;
 
   const handleAccept = async () => {
-    if (!checkedTos || !checkedPrivacy) return;
+    if (!checkedTos || !checkedPrivacy || loading) return;
     setLoading(true);
-    await acceptTos();
+    setErrorMsg(null);
+    const result = await acceptTos();
+    if (!result.ok) {
+      setErrorMsg(result.error || 'Kunde inte spara ditt godkännande. Försök igen.');
+    }
     setLoading(false);
   };
 
@@ -152,6 +157,23 @@ export default function TermsModal() {
             </span>
           </label>
         </div>
+
+        {errorMsg && (
+          <div
+            role="alert"
+            style={{
+              background: 'rgba(239, 68, 68, 0.12)',
+              color: '#fca5a5',
+              border: '1px solid rgba(239, 68, 68, 0.35)',
+              borderRadius: '8px',
+              padding: '0.85rem 1rem',
+              marginBottom: '1rem',
+              fontSize: '0.92rem',
+            }}
+          >
+            {errorMsg}
+          </div>
+        )}
 
         <button 
           onClick={handleAccept}

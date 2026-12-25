@@ -1,10 +1,12 @@
 import { createClient } from '@supabase/supabase-js';
 import webpush from 'web-push';
+import { verifyCronSecret } from './_auth.js';
 
 export default async function handler(req, res) {
-  // Verifiera att anropet kommer från Vercel Cron (säkerhet)
-  if (req.headers.authorization !== `Bearer ${process.env.CRON_SECRET}`) {
-    return res.status(401).end('Unauthorized');
+  // Verifiera fail-closed att anropet kommer från Vercel Cron (SE-003)
+  const cronAuth = verifyCronSecret(req.headers, process.env.CRON_SECRET);
+  if (!cronAuth.ok) {
+    return res.status(cronAuth.status).end(cronAuth.error);
   }
 
   const supabaseUrl = process.env.VITE_SUPABASE_URL;

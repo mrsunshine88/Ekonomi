@@ -1,14 +1,10 @@
 import { createClient } from '@supabase/supabase-js';
 import Stripe from 'stripe';
+import { authenticateRequest, verifyHouseholdMembership } from './_auth.js';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method Not Allowed' });
-  }
-
-  const { householdId } = req.body;
-  if (!householdId) {
-    return res.status(400).json({ error: 'Missing householdId' });
   }
 
   const supabaseUrl = process.env.VITE_SUPABASE_URL;
@@ -20,37 +16,65 @@ export default async function handler(req, res) {
 
   const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
+  // 1. Verifiera Supabase JWT (SE-001)
+  const auth = await authenticateRequest(supabase, req);
+  if (!auth.ok) {
+    return res.status(auth.status).json({ error: auth.error });
+  }
+
+  const householdId = req.body && typeof req.body === 'object' ? req.body.householdId : null;
+  if (!householdId) {
+    return res.status(400).json({ error: 'Missing householdId' });
+  }
+
+  // 2. Verifiera att användaren faktiskt tillhör angivet hushåll (förhindrar IDOR)
+  const membership = await verifyHouseholdMembership(supabase, auth.user.id, householdId);
+  if (!membership.ok) {
+    return res.status(membership.status).json({ error: membership.error });
+  }
+
   try {
-    // 1. Fetch household to get Stripe Customer ID
-    const { data: hh } = await supabase.from('households').select('stripe_customer_id').eq('id', householdId).single();
-    
+    // 3. Fetch household to get Stripe Customer ID
+    const { data: hh, error: hhError } = await supabase
+      .from('households')
+      .select('stripe_customer_id')
+      .eq('id', householdId)
+      .single();
+
+    if (hhError) {
+      console.error('Stripe Portal Household Lookup Error:', hhError);
+      return res.status(500).json({ error: 'Kunde inte hämta hushållsuppgifter.' });
+    }
+
     if (!hh || !hh.stripe_customer_id) {
       return res.status(400).json({ error: 'No active subscription found for this household.' });
     }
 
-    // 2. Fetch Stripe secret
-    const { data: secrets } = await supabase.from('admin_secrets').select('value').eq('key', 'STRIPE_SECRET_KEY').single();
-    if (!secrets || !secrets.value) {
+    // 4. Fetch Stripe secret
+    const { data: secrets, error: secretError } = await supabase
+      .from('admin_secrets')
+      .select('value')
+      .eq('key', 'STRIPE_SECRET_KEY')
+      .single();
+
+    if (secretError || !secrets || !secrets.value) {
       return res.status(500).json({ error: 'Stripe is not configured in Admin Dashboard.' });
     }
 
-    const stripeSecret = secrets.value;
-    const stripe = new Stripe(stripeSecret, { apiVersion: '2023-10-16' });
+    const stripe = new Stripe(secrets.value, { apiVersion: '2023-10-16' });
 
-    // Determine the host for return URL
     const host = req.headers.host || 'localhost:5173';
     const protocol = host.includes('localhost') ? 'http' : 'https';
     const origin = `${protocol}://${host}`;
 
-    // Create Stripe Customer Portal session
     const session = await stripe.billingPortal.sessions.create({
       customer: hh.stripe_customer_id,
       return_url: `${origin}`,
     });
 
-    res.status(200).json({ url: session.url });
+    return res.status(200).json({ url: session.url });
   } catch (error) {
     console.error('Stripe Portal Error:', error);
-    res.status(500).json({ error: error.message });
+    return res.status(500).json({ error: 'Kunde inte öppna prenumerationsportalen.' });
   }
 }

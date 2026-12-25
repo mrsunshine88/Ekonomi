@@ -1,21 +1,46 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import webpush from 'npm:web-push'
+import { verifyBearerSecret } from '../_shared/auth.ts'
 
-const supabaseUrl = Deno.env.get('SUPABASE_URL')!
-const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
-const vapidPublicKey = Deno.env.get('VAPID_PUBLIC_KEY')!
-const vapidPrivateKey = Deno.env.get('VAPID_PRIVATE_KEY')!
+const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? ''
+const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
+const vapidPublicKey = Deno.env.get('VAPID_PUBLIC_KEY') ?? ''
+const vapidPrivateKey = Deno.env.get('VAPID_PRIVATE_KEY') ?? ''
 
-webpush.setVapidDetails(
-  'mailto:support@smartekonomi.nu',
-  vapidPublicKey,
-  vapidPrivateKey
-)
+if (vapidPublicKey && vapidPrivateKey) {
+  webpush.setVapidDetails(
+    'mailto:support@smartekonomi.nu',
+    vapidPublicKey,
+    vapidPrivateKey
+  )
+}
 
 const supabase = createClient(supabaseUrl, supabaseServiceKey)
 
-serve(async () => {
+serve(async (req) => {
+  if (req.method !== 'POST') {
+    return new Response(JSON.stringify({ error: 'Method Not Allowed' }), {
+      status: 405,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+
+  const authCheck = verifyBearerSecret(req.headers, Deno.env.get('CRON_SECRET'))
+  if (!authCheck.ok) {
+    return new Response(JSON.stringify({ error: authCheck.error }), {
+      status: authCheck.status,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+
+  if (!supabaseUrl || !supabaseServiceKey || !vapidPublicKey || !vapidPrivateKey) {
+    return new Response(JSON.stringify({ error: 'Missing server configuration' }), {
+      status: 500,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+
   try {
     const today = new Date().getDate();
 

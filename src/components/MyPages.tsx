@@ -3,6 +3,7 @@ import { useAuth } from '../AuthContext';
 import { useStore } from '../store';
 import { supabase } from '../supabase';
 import { exportGDPRDataToExcel } from '../excel';
+import { sanitizeLocalStorageForGdpr } from '../utils/gdprSanitizer';
 
 export default function MyPages() {
   const { user, householdId, role, refreshHousehold } = useAuth();
@@ -238,14 +239,15 @@ export default function MyPages() {
       // 4. Chat Sessions (ärenden man varit tilldelad)
       const { data: chatData } = await supabase.from('chat_sessions').select('*').eq('assigned_to', userId);
 
-      // 5. LocalStorage
-      const localStorageData: Record<string, string> = {};
+      // 5. LocalStorage – enbart strikt allowlistade UI-inställningar (aldrig auth-tokens, SE-038)
+      const rawLocalStorage: Record<string, string> = {};
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
         if (key) {
-          localStorageData[key] = localStorage.getItem(key) || '';
+          rawLocalStorage[key] = localStorage.getItem(key) || '';
         }
       }
+      const localStorageData = sanitizeLocalStorageForGdpr(rawLocalStorage);
 
       const gdprData = {
         state: useStore.getState().state,
@@ -348,13 +350,25 @@ export default function MyPages() {
   const handleManageSubscription = async () => {
     setLoading(true);
     try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.access_token) {
+        throw new Error('Din session har gått ut. Ladda om sidan och logga in igen.');
+      }
       const res = await fetch('/api/create-portal', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ householdId })
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({ householdId }),
       });
       const data = await res.json();
-      if (data.error) throw new Error(data.error);
+      if (!res.ok || data.error) {
+        throw new Error(data.error || 'Kunde inte öppna prenumerationsportalen.');
+      }
+      if (!data.url) {
+        throw new Error('Saknar giltig portallänk från servern.');
+      }
       window.location.href = data.url;
     } catch (e: unknown) {
       setMsg('❌ Kunde inte öppna prenumeration: ' + (e instanceof Error ? e.message : String(e)));

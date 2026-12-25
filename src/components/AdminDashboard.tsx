@@ -558,11 +558,22 @@ export default function AdminDashboard() {
 
   const fetchStripeStatus = async () => {
     try {
-      const res = await fetch('/api/check-stripe');
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.access_token) {
+        setStripeConfigured(false);
+        setStripeReason('Ej inloggad');
+        return;
+      }
+      const res = await fetch('/api/check-stripe', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+        },
+      });
       const json = await res.json();
-      setStripeConfigured(json.active);
-      if (!json.active && json.reason) {
-        setStripeReason(json.reason);
+      setStripeConfigured(Boolean(res.ok && json.active));
+      if (!res.ok || !json.active) {
+        setStripeReason(json.reason || json.error || 'Okänt fel');
       } else {
         setStripeReason(null);
       }

@@ -26,7 +26,7 @@ interface AuthState {
   bootstrapDegraded: boolean;
   refreshHousehold: () => Promise<void>;
   retryAuthBootstrap: () => void;
-  acceptTos: () => Promise<void>;
+  acceptTos: () => Promise<{ ok: boolean; error?: string }>;
   isRecoveringPassword: boolean;
   setIsRecoveringPassword: (val: boolean) => void;
   isAdmin: boolean;
@@ -64,7 +64,7 @@ const AuthContext = createContext<AuthState>({
   bootstrapDegraded: false,
   refreshHousehold: async () => {},
   retryAuthBootstrap: () => {},
-  acceptTos: async () => {},
+  acceptTos: async () => ({ ok: false, error: 'Ej inloggad.' }),
   isRecoveringPassword: false,
   setIsRecoveringPassword: () => {},
   isAdmin: false,
@@ -259,17 +259,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
-  const acceptTos = useCallback(async () => {
+  const acceptTos = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
     const currentUser = userRef.current;
-    if (!currentUser) return;
+    if (!currentUser) return { ok: false, error: 'Du måste vara inloggad för att godkänna villkoren.' };
     const guard = guardRef.current;
     const targetUserId = currentUser.id;
     const targetGeneration = guard.authGeneration;
 
-    if (!guard.isContextValid(targetUserId, targetGeneration)) return;
+    if (!guard.isContextValid(targetUserId, targetGeneration)) {
+      return { ok: false, error: 'Sessionen ändrades. Försök igen.' };
+    }
 
-    // Optimistisk uppdatering så modalen stängs omedelbart
-    setTosAccepted(true);
+    // SE-056: Sätt aldrig tosAccepted = true förrän databasuppdateringen bekräftats
     try {
       const { error } = await withTimeout(
         (signal) =>
@@ -281,13 +282,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         PROFILE_FETCH_TIMEOUT_MS,
         'acceptTos'
       );
-      if (!guard.isContextValid(targetUserId, targetGeneration)) return;
+      if (!guard.isContextValid(targetUserId, targetGeneration)) {
+        return { ok: false, error: 'Sessionen ändrades.' };
+      }
       if (error) {
         console.error('Failed to accept TOS', error);
+        setTosAccepted(false);
+        return {
+          ok: false,
+          error: 'Kunde inte spara ditt godkännande. Kontrollera internetuppkopplingen och försök igen.',
+        };
       }
+      setTosAccepted(true);
+      return { ok: true };
     } catch (e) {
-      if (!guard.isContextValid(targetUserId, targetGeneration)) return;
+      if (!guard.isContextValid(targetUserId, targetGeneration)) {
+        return { ok: false, error: 'Sessionen ändrades.' };
+      }
       console.error(e);
+      setTosAccepted(false);
+      return {
+        ok: false,
+        error: 'Kunde inte spara ditt godkännande. Kontrollera internetuppkopplingen och försök igen.',
+      };
     }
   }, []);
 

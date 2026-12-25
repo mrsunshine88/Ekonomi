@@ -190,17 +190,22 @@ export default function SupportView() {
              }
            }
            
-           // 2. Trigga Vercel Push så att den vakna datorn väcker den låsta mobilen!
+           // 2. Trigga Vercel Push med autentiserad session (SE-004)
            if (myActive.assigned_name) {
-             fetch('https://www.smartekonomi.nu/api/send-push', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  action: 'assigned',
-                  target_email: myActive.assigned_name,
-                  ticket_type: myActive.ticket_type || 'chat'
-                })
-              }).catch(err => console.error('Kunde inte trigga Push-notis från datorn:', err));
+             supabase.auth.getSession().then(({ data: { session } }) => {
+               if (!session?.access_token) return;
+               fetch('/api/send-push', {
+                 method: 'POST',
+                 headers: {
+                   'Content-Type': 'application/json',
+                   Authorization: `Bearer ${session.access_token}`,
+                 },
+                 body: JSON.stringify({
+                   action: 'assigned',
+                   session_id: myActive.id,
+                 }),
+               }).catch(err => console.error('Kunde inte trigga Push-notis från datorn:', err));
+             });
            }
          }
       }

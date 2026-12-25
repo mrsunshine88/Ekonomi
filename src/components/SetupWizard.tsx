@@ -135,13 +135,19 @@ export default function SetupWizard() {
       if (paywallActive) {
         setLoadingMsg('Startar betalning...');
         const { data: { session } } = await supabase.auth.getSession();
+        if (!session?.access_token) {
+          throw new Error('Din session har gått ut. Ladda om sidan och logga in igen.');
+        }
         const res = await fetch('/api/create-checkout', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ householdId: data.household_id, customerEmail: session?.user?.email })
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify({ householdId: data.household_id, customerEmail: session.user?.email })
         });
         const checkoutData = await res.json();
-        if (checkoutData.error) throw new Error(checkoutData.error);
+        if (!res.ok || checkoutData.error) throw new Error(checkoutData.error || 'Kunde inte starta betalning.');
         window.location.href = checkoutData.url;
       } else {
         await refreshHousehold();
@@ -208,13 +214,19 @@ export default function SetupWizard() {
       if (proceedToPaywall) {
         setLoadingMsg('Startar betalning...');
         const { data: { session } } = await supabase.auth.getSession();
+        if (!session?.access_token) {
+          throw new Error('Din session har gått ut. Ladda om sidan och logga in igen.');
+        }
         const res = await fetch('/api/create-checkout', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ householdId: data.household_id, customerEmail: session?.user?.email })
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify({ householdId: data.household_id, customerEmail: session.user?.email })
         });
         const checkoutData = await res.json();
-        if (checkoutData.error) throw new Error(checkoutData.error);
+        if (!res.ok || checkoutData.error) throw new Error(checkoutData.error || 'Kunde inte starta betalning.');
         window.location.href = checkoutData.url;
       } else {
         await refreshHousehold();

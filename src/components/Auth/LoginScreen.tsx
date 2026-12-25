@@ -91,31 +91,44 @@ export default function LoginScreen() {
         const { error } = await supabase.auth.signInWithPassword({ email, password });
         if (error) throw error;
       } else {
+        const neutralSignupMsg =
+          'Om e-postadressen inte redan är registrerad har vi skickat en bekräftelselänk till din inkorg (kolla även skräpposten). Har du redan ett konto kan du logga in eller återställa lösenordet.';
+
         const { data, error } = await supabase.auth.signUp({ email, password });
-        if (error) throw error;
-        
-        if (data?.user?.identities?.length === 0) {
-          throw new Error('User already registered');
-        }
-        
-        if (data?.user) {
-          // Skapa profil - VIKTIGT: invänta att detta blir klart innan vi visar success-meddelande
-          const { error: profileError } = await supabase.from('profiles').insert([{ id: data.user.id, email: data.user.email }]);
-          if (profileError && profileError.code !== '23505') {
-             console.error("Profile creation error:", profileError);
+        if (error) {
+          // SE-068: Avslöja aldrig om e-postadressen redan existerar
+          if (error.message === 'User already registered') {
+            setSuccessMsg(neutralSignupMsg);
+            return;
           }
-          
+          throw error;
+        }
+
+        if (data?.user?.identities?.length === 0) {
+          // SE-068: Identiskt neutralt meddelande vid befintligt konto
+          setSuccessMsg(neutralSignupMsg);
+          return;
+        }
+
+        if (data?.user) {
           if (data.session) {
+            // SE-058: Skapa bara profil från klienten när vi har autentiserad session;
+            // vid e-postbekräftelse (session === null) skapas profilen av DB-triggern handle_new_user.
+            const { error: profileError } = await supabase
+              .from('profiles')
+              .upsert([{ id: data.user.id, email: data.user.email }], { onConflict: 'id' });
+            if (profileError && profileError.code !== '23505') {
+              console.error('Profile creation error:', profileError);
+            }
             setSuccessMsg('Konto skapat! Molnsynk aktiverad. Du loggas in...');
           } else {
-            setSuccessMsg('Konto skapat! ✅ Kolla din inkorg (och skräppost) för att bekräfta din e-postadress, logga sedan in.');
+            setSuccessMsg(neutralSignupMsg);
           }
         }
       }
     } catch (err: unknown) {
       let msg = (err instanceof Error ? err.message : String(err)) || 'Ett fel uppstod';
       if (msg === 'Invalid login credentials') msg = 'Fel e-postadress eller lösenord.';
-      if (msg === 'User already registered') msg = 'E-postadressen används redan av ett annat konto.';
       if (msg.includes('User is banned') || msg.toLowerCase().includes('banned')) msg = 'Ditt konto är blockerat av en administratör.';
       if (msg.includes('Password should be at least')) msg = 'Lösenordet måste vara minst 6 tecken långt.';
       if (msg.includes('Email not confirmed')) msg = 'Du måste bekräfta din e-postadress. Kolla inkorgen!';

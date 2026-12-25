@@ -16,6 +16,36 @@ export default function ChatBubble() {
   const [queuePosition, setQueuePosition] = useState<number | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isOpenRef = useRef(isOpen);
+  const chatGenerationRef = useRef(0);
+  const verifyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const userId = user?.id ?? null;
+
+  // SE-073: Nollställ all chattdata och invalidera pågående asynkrona svar omedelbart vid kontobyte/utloggning
+  useEffect(() => {
+    chatGenerationRef.current += 1;
+    if (verifyTimerRef.current !== null) {
+      clearTimeout(verifyTimerRef.current);
+      verifyTimerRef.current = null;
+    }
+    setSessionId(null);
+    setSessionStatus(null);
+    setMessages([]);
+    setInputText('');
+    setUnreadCount(0);
+    setQueuePosition(null);
+    setIsOpen(false);
+    setIsSending(false);
+  }, [userId]);
+
+  useEffect(() => {
+    return () => {
+      chatGenerationRef.current += 1;
+      if (verifyTimerRef.current !== null) {
+        clearTimeout(verifyTimerRef.current);
+        verifyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Keep ref in sync and reset unread when opening
   useEffect(() => {
@@ -71,7 +101,9 @@ export default function ChatBubble() {
 
   // Fetch existing session and messages if user is logged in or visitor
   useEffect(() => {
-    if ((!chatGlobalOpen && !sessionId) || (!user && !visitorId)) return;
+    if ((!chatGlobalOpen && !sessionId) || (!userId && !visitorId)) return;
+
+    const generationAtStart = chatGenerationRef.current;
 
     const initChat = async () => {
       // Find active, assigned or waiting session
@@ -82,8 +114,8 @@ export default function ChatBubble() {
         .order('created_at', { ascending: false })
         .limit(1);
 
-      if (user) {
-        query = query.eq('user_id', user.id);
+      if (userId) {
+        query = query.eq('user_id', userId);
       } else if (visitorId) {
         query = query.eq('visitor_id', visitorId);
       } else {
@@ -91,6 +123,7 @@ export default function ChatBubble() {
       }
 
       const { data: sessionData } = await query.maybeSingle();
+      if (chatGenerationRef.current !== generationAtStart) return;
 
       if (sessionData) {
         setSessionId(sessionData.id);
@@ -101,20 +134,27 @@ export default function ChatBubble() {
           .select('*')
           .eq('session_id', sessionData.id)
           .order('created_at', { ascending: true });
-        
+
+        if (chatGenerationRef.current !== generationAtStart) return;
         if (msgs) setMessages(msgs);
+      } else {
+        setSessionId(null);
+        setSessionStatus(null);
+        setMessages([]);
       }
     };
 
     initChat();
-  }, [user, visitorId, chatGlobalOpen]);
+  }, [userId, visitorId, chatGlobalOpen]);
 
   // Listen to new messages and session status changes if we have a session
   useEffect(() => {
     if (!sessionId) return;
 
-    const channel = supabase.channel(`chat_${sessionId}`)
+    const generationAtStart = chatGenerationRef.current;
+    const channel = supabase.channel(`chat_${sessionId}_${generationAtStart}`)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages', filter: `session_id=eq.${sessionId}` }, (payload: { new: { [key: string]: any } }) => {
+        if (chatGenerationRef.current !== generationAtStart) return;
         setMessages(prev => {
           if (prev.some(m => m.id === payload.new.id)) return prev;
           return [...prev, payload.new];
@@ -125,6 +165,7 @@ export default function ChatBubble() {
         }
       })
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'chat_sessions', filter: `id=eq.${sessionId}` }, (payload: { new: { [key: string]: string } }) => {
+        if (chatGenerationRef.current !== generationAtStart) return;
         if (payload.new.status) {
           setSessionStatus(payload.new.status as 'active' | 'waiting' | 'closed');
         }
@@ -134,7 +175,7 @@ export default function ChatBubble() {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [sessionId]);
+  }, [sessionId, userId]);
 
   // Prenumerera på kö-förändringar i realtid + en långsam fallback-poll
   useEffect(() => {
@@ -203,22 +244,37 @@ export default function ChatBubble() {
         
         // Fix: Läs av status igen efter en halv sekund eftersom backend-triggern 
         // kan tilldela ärendet omedelbart (innan vår websocket hinner prenumerera)
-        setTimeout(async () => {
-          const { data: verifySession } = await supabase.from('chat_sessions').select('status, assigned_name, ticket_type').eq('id', newSession.id).single();
+        const generationAtSend = chatGenerationRef.current;
+        if (verifyTimerRef.current !== null) {
+          clearTimeout(verifyTimerRef.current);
+        }
+        verifyTimerRef.current = setTimeout(async () => {
+          if (chatGenerationRef.current !== generationAtSend) return;
+          const { data: verifySession } = await supabase
+            .from('chat_sessions')
+            .select('status, assigned_name, ticket_type')
+            .eq('id', newSession.id)
+            .single();
+          if (chatGenerationRef.current !== generationAtSend) return;
           if (verifySession) {
             setSessionStatus(verifySession.status as any);
-            
+
             // Om backend-triggern precis tilldelade ärendet till en agent,
-            // väcker vi agentens telefon genom att trigga Vercel Push härifrån kundens webbläsare!
+            // väcker vi agentens telefon via verifierat API-anrop (SE-004).
             if (verifySession.status === 'assigned' && verifySession.assigned_name) {
-              fetch('https://www.smartekonomi.nu/api/send-push', {
+              const { data: { session } } = await supabase.auth.getSession();
+              const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+              if (session?.access_token) {
+                headers.Authorization = `Bearer ${session.access_token}`;
+              }
+              fetch('/api/send-push', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers,
                 body: JSON.stringify({
                   action: 'assigned',
-                  target_email: verifySession.assigned_name,
-                  ticket_type: verifySession.ticket_type || 'chat'
-                })
+                  session_id: newSession.id,
+                  visitor_id: !userId ? visitorId : undefined,
+                }),
               }).catch(err => console.error('Kunde inte skicka push från kund-vy:', err));
             }
           }
