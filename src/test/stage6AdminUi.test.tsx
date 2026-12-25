@@ -629,10 +629,10 @@ describe('Stage 6 Admin Panel & Activity Tracking UI Tests', () => {
     });
     expect(getTouchCalls()).toBe(3);
 
-    // Offline -> even when stale, visibilitychange does NOT ping
-    localStorage.setItem('last_seen_ping_user-B', String(Date.now() - 20 * 60 * 1000));
+    // Offline -> advance 20 min (genuinely stale in both memory & localStorage), visibilitychange does NOT ping while offline
     Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
     await act(async () => {
+      vi.advanceTimersByTime(20 * 60 * 1000);
       document.dispatchEvent(new Event('visibilitychange'));
       await Promise.resolve();
     });
@@ -645,5 +645,179 @@ describe('Stage 6 Admin Panel & Activity Tracking UI Tests', () => {
       await Promise.resolve();
     });
     expect(getTouchCalls()).toBe(4);
+  });
+
+  it('SE-090 (Defect #2): AuthContext keeps in-memory 15-min throttle when localStorage throws', async () => {
+    vi.useFakeTimers();
+    let authCb: ((event: string, session: unknown) => void) | null = null;
+    onAuthStateChangeMock.mockImplementation((cb: (event: string, session: unknown) => void) => {
+      authCb = cb;
+      return { data: { subscription: { unsubscribe: vi.fn() } } };
+    });
+
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('SecurityError: storage blocked');
+    });
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+
+    fromMock.mockImplementation(() =>
+      makeChain({
+        data: { household_id: 'hh-1', role: 'owner', tos_accepted: true, setup_status: 'subscriber', chat_agent: false },
+        error: null,
+      })
+    );
+    rpcMock.mockImplementation((name: string) => {
+      const res = name === 'is_user_admin' ? { data: false, error: null } : { data: null, error: null };
+      const p = Promise.resolve(res) as Promise<typeof res> & { abortSignal: () => Promise<typeof res> };
+      p.abortSignal = () => p;
+      return p;
+    });
+
+    try {
+      render(
+        <AuthProvider>
+          <div>app</div>
+        </AuthProvider>
+      );
+
+      await act(async () => {
+        authCb?.('INITIAL_SESSION', {
+          access_token: 'tok-mem',
+          user: { id: 'user-mem', email: 'mem@example.com' },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const getTouchCalls = () => rpcMock.mock.calls.filter(([name]) => name === 'touch_last_seen').length;
+      expect(getTouchCalls()).toBe(1);
+
+      // Rapid scroll/keydown/pointerdown within 15 min MUST stay throttled via memoryLastPingMs!
+      await act(async () => {
+        for (let i = 0; i < 10; i++) {
+          window.dispatchEvent(new Event('scroll'));
+          window.dispatchEvent(new Event('keydown'));
+          window.dispatchEvent(new Event('pointerdown'));
+        }
+        await Promise.resolve();
+      });
+      expect(getTouchCalls()).toBe(1);
+
+      // After 16 min, real interaction triggers next ping
+      await act(async () => {
+        vi.advanceTimersByTime(16 * 60 * 1000);
+        window.dispatchEvent(new Event('pointerdown'));
+        await Promise.resolve();
+      });
+      expect(getTouchCalls()).toBe(2);
+    } finally {
+      getItemSpy.mockRestore();
+      setItemSpy.mockRestore();
+    }
+  });
+
+  it('SE-093 (Defect #3): Funnel period switch discards stale RPC responses and hides drop-off on error', async () => {
+    let resolveSlow7d!: (val: { data: unknown; error: null }) => void;
+
+    rpcMock.mockImplementation((name: string, args?: { p_days?: number | null }) => {
+      if (name === 'get_admin_funnel_stats') {
+        if (args?.p_days === 7) {
+          return new Promise((res) => {
+            resolveSlow7d = res;
+          });
+        }
+        if (args?.p_days === null) {
+          return Promise.resolve({ data: null, error: { message: 'Funnel RPC failed' } });
+        }
+        return Promise.resolve({
+          data: [
+            { event: 'page_view', unique_sessions: 100 },
+            { event: 'demo_start', unique_sessions: 10 },
+          ],
+          error: null,
+        });
+      }
+      if (name === 'admin_get_all_users') return Promise.resolve({ data: [], error: null });
+      if (name === 'get_admin_stats') return Promise.resolve({ data: [{ total_members: 0, active_households: 0 }], error: null });
+      return Promise.resolve({ data: null, error: null });
+    });
+
+    render(<AdminDashboard />);
+    fireEvent.click(screen.getByRole('button', { name: /Trafik/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Störst drop-off/i)).toBeTruthy();
+    });
+
+    // Switch to 7d (wait 1 microtask so the slow RPC is actually in-flight), then switch to Totalt (errors)
+    fireEvent.click(screen.getByRole('button', { name: '7 dagar' }));
+    await waitFor(() => {
+      expect(typeof resolveSlow7d).toBe('function');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Totalt' }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Funnel RPC failed/i)).toBeTruthy();
+    });
+    // Drop-off card MUST be hidden when funnelError is set!
+    expect(screen.queryByText(/Störst drop-off/i)).toBeNull();
+
+    // Now resolve the stale 7d request -> MUST NOT overwrite error state or resurrect stale counts
+    await act(async () => {
+      resolveSlow7d({
+        data: [{ event: 'page_view', unique_sessions: 7777 }],
+        error: null,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('7777')).toBeNull();
+    expect(screen.getByText(/Funnel RPC failed/i)).toBeTruthy();
+  });
+
+  it('SE-099 (Defect #1): AdminLearning displays real PostgREST error message (never [object Object]) and hides empty card on loadError', async () => {
+    // 1. Load error hides empty-state card
+    fromMock.mockImplementationOnce(() =>
+      makeChain({ data: null, error: { message: 'DB unreachable' } })
+    );
+    render(<AdminLearning />);
+    await waitFor(() => {
+      expect(screen.getByText(/DB unreachable/i)).toBeTruthy();
+    });
+    expect(screen.queryByText(/Inga kandidater just nu/i)).toBeNull();
+
+    // 2. Approve RPC returns plain PostgREST error object -> displays actual message, NOT [object Object]
+    cleanup();
+    fromMock.mockImplementationOnce(() =>
+      makeChain({
+        data: [
+          {
+            normalized_name: 'TESTBOLAG',
+            transaction_direction: 'OUT',
+            category: 'BILL',
+            household_count: 3,
+            first_discovered_at: '2026-03-01T00:00:00Z',
+          },
+        ],
+        error: null,
+      })
+    );
+    rpcMock.mockImplementationOnce(async () => ({
+      data: null,
+      error: { message: 'RLS policy denied approve', code: '42501' },
+    }));
+
+    render(<AdminLearning />);
+    await waitFor(() => {
+      expect(screen.getByText('TESTBOLAG')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /OK/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Godkänn/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/RLS policy denied approve/i)).toBeTruthy();
+    });
+    expect(screen.queryByText(/\[object Object\]/)).toBeNull();
   });
 });

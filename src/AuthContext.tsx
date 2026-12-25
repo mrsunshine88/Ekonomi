@@ -622,24 +622,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     let cancelled = false;
     let hasInteraction = false;
+    let memoryLastPingMs: number | null = null;
     const storageKey = `last_seen_ping_${userId}`;
 
     const readLastPingMs = (): number | null => {
+      let storedMs: number | null = null;
       try {
         const raw = localStorage.getItem(storageKey);
-        if (!raw) return null;
-        const parsed = Number(raw);
-        return Number.isFinite(parsed) ? parsed : null;
+        if (raw) {
+          const parsed = Number(raw);
+          if (Number.isFinite(parsed)) storedMs = parsed;
+        }
       } catch {
-        return null;
+        // Fallback till in-memory throttle om localStorage inte är tillgängligt
       }
+      if (storedMs !== null && memoryLastPingMs !== null) {
+        return Math.max(storedMs, memoryLastPingMs);
+      }
+      return storedMs ?? memoryLastPingMs;
     };
 
     const writeLastPingMs = (ms: number) => {
+      memoryLastPingMs = ms;
       try {
         localStorage.setItem(storageKey, String(ms));
       } catch {
-        // Ignorera om localStorage är begränsat
+        // In-memory throttle skyddar mot stormar även när localStorage kastar fel
       }
     };
 

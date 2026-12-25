@@ -466,7 +466,17 @@ export default function AdminDashboard() {
   const [funnelData, setFunnelData] = useState<Record<string, number>>({});
   const [funnelLoading, setFunnelLoading] = useState(false);
   const [funnelError, setFunnelError] = useState<string | null>(null);
+  const funnelRequestIdRef = useRef(0);
+  const isMountedRef = useRef(true);
   const statsDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      funnelRequestIdRef.current += 1;
+    };
+  }, []);
 
   // Presence – läses från Zustand (hanteras centralt i App.tsx)
   const presenceSessions = useStore(s => s.presenceSessions) as PresenceEntry[];
@@ -509,12 +519,14 @@ export default function AdminDashboard() {
     }
   };
 
-  const fetchFunnel = async (period: '7d' | '30d' | 'all') => {
+  const fetchFunnel = useCallback(async (period: '7d' | '30d' | 'all') => {
+    const requestId = ++funnelRequestIdRef.current;
     setFunnelLoading(true);
     setFunnelError(null);
     try {
       const p_days = period === '7d' ? 7 : period === '30d' ? 30 : null;
       const { data, error } = await supabase.rpc('get_admin_funnel_stats', { p_days });
+      if (!isMountedRef.current || funnelRequestIdRef.current !== requestId) return;
       if (error) throw error;
 
       const result: Record<string, number> = {};
@@ -525,26 +537,26 @@ export default function AdminDashboard() {
       }
       setFunnelData(result);
     } catch (e: unknown) {
+      if (!isMountedRef.current || funnelRequestIdRef.current !== requestId) return;
       console.error('Kunde inte hämta funnel-data', e);
-      setFunnelError(
-        e instanceof Error
-          ? e.message
-          : (typeof e === 'object' && e !== null && 'message' in e
-              ? String((e as { message: unknown }).message)
-              : 'Kunde inte hämta funnel-data.')
-      );
+      setFunnelError(getErrorMessage(e));
     } finally {
-      setFunnelLoading(false);
+      if (isMountedRef.current && funnelRequestIdRef.current === requestId) {
+        setFunnelLoading(false);
+      }
     }
-  };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     void Promise.resolve().then(() => {
       if (!cancelled) void fetchFunnel(funnelPeriod);
     });
-    return () => { cancelled = true; };
-  }, [funnelPeriod]);
+    return () => {
+      cancelled = true;
+      funnelRequestIdRef.current += 1;
+    };
+  }, [funnelPeriod, fetchFunnel]);
 
   // Tick var 10:e sekund för stuck-beräkning (ingen nätverkstrafik)
   useEffect(() => {
@@ -881,7 +893,7 @@ export default function AdminDashboard() {
       
       setMsg('📞 Kontaktuppgifter sparades!');
     } catch (e: unknown) {
-      setMsg('❌ Kunde inte spara kontaktuppgifter: ' + ((e instanceof Error ? e.message : String(e)) || JSON.stringify(e)));
+      setMsg('❌ Kunde inte spara kontaktuppgifter: ' + getErrorMessage(e));
     } finally {
       setLoading(false);
     }
@@ -1171,7 +1183,7 @@ export default function AdminDashboard() {
         )}
 
         {/* Störst drop-off */}
-        {!funnelLoading && (() => {
+        {!funnelLoading && !funnelError && (() => {
           let worst = { label: '', drop: 100, prev: 0, curr: 0 };
           FUNNEL_STEPS.forEach((step, i) => {
             if (i === 0) return;

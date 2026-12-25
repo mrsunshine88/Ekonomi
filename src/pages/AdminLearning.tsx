@@ -16,6 +16,14 @@ const CATEGORY_LABELS: Record<string, string> = {
   VARIABLE_INCOME: '📈 Rörlig inkomst',
 };
 
+function getErrorMessage(e: unknown): string {
+  if (e instanceof Error) return e.message;
+  if (typeof e === 'object' && e !== null && 'message' in e) {
+    return String((e as { message: unknown }).message);
+  }
+  return String(e);
+}
+
 export default function AdminLearning() {
   const { isAdmin, loading: authLoading } = useAuth();
   const [candidates, setCandidates] = useState<Candidate[]>([]);
@@ -93,7 +101,7 @@ export default function AdminLearning() {
           c.category === candidate.category)
       ));
     } catch (e: unknown) {
-      setErrorMsg('Kunde inte godkänna: ' + (e instanceof Error ? e.message : String(e)));
+      setErrorMsg('Kunde inte godkänna: ' + getErrorMessage(e));
     } finally {
       setApproving(null);
     }
@@ -119,7 +127,7 @@ export default function AdminLearning() {
           c.category === candidate.category)
       ));
     } catch (e: unknown) {
-      setErrorMsg('Kunde inte neka: ' + (e instanceof Error ? e.message : String(e)));
+      setErrorMsg('Kunde inte neka: ' + getErrorMessage(e));
     } finally {
       setApproving(null);
     }
@@ -207,7 +215,7 @@ export default function AdminLearning() {
       </div>
 
       {/* Kandidat-kort */}
-      {candidates.length === 0 ? (
+      {!loadError && candidates.length === 0 ? (
         <div style={{
           background: 'var(--surface-color)', border: '1px solid var(--border-color)',
           borderRadius: '1rem', padding: '2.5rem 1.5rem', textAlign: 'center'
