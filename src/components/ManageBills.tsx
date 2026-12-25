@@ -12,6 +12,8 @@ import { supabase } from '../supabase';
 import PaywallModal from './PaywallModal';
 import { normalizeLearningString } from '../utils/normalization';
 import { trackFunnelEvent } from '../hooks/useFunnelTracker';
+import { getLockedAccountIds, parsePaymentId, TOP_TOTAL_LOCK, TOP_TOTAL_ONLY_ACTION } from '../engine/paymentIds';
+import { isPrivateMonthLockedForUser } from '../engine/snapshots';
 
 interface Props {
   readOnly?: boolean;
@@ -1188,42 +1190,20 @@ export default function ManageBills({ readOnly }: Props) {
                   const monthData = state.months[monthId];
                   const handled = monthData.handledPayments || {};
                   
-                  // Kalkylera vilka konton som faktiskt ÄR låsta denna månaden
-                  const lockedAccounts = new Set<string>();
-                  Object.keys(handled).forEach(paymentId => {
-                    if (handled[paymentId]) {
-                      if (paymentId === 'top_total_lock') {
-                        state.accounts.forEach(acc => lockedAccounts.add(acc.id));
-                      } else if (paymentId.startsWith('transfer_')) {
-                        const parts = paymentId.split('_');
-                        const personId = parts[1];
-                        const sharedId = parts.slice(2).join('_');
-                        lockedAccounts.add(personId);
-                        lockedAccounts.add(sharedId);
-                      } else if (paymentId.startsWith('swish_')) {
-                        const parts = paymentId.split('_');
-                        if (parts.length > 3 && parts[2] === 'to') {
-                            lockedAccounts.add(parts[1]);
-                            lockedAccounts.add(parts.slice(3).join('_'));
-                        } else {
-                            lockedAccounts.add(parts[1]);
-                            lockedAccounts.add(parts[2]);
-                        }
-                      }
-                    }
-                  });
+                  const knownAccountIds = state.accounts.map(a => a.id);
+                  const lockedAccounts = getLockedAccountIds(handled, state.accounts);
 
-                  if (lockedAccounts.size === 0 && !handled['top_total_lock']) return null;
+                  if (lockedAccounts.size === 0 && !handled[TOP_TOTAL_LOCK]) return null;
 
                   return (
                     <div key={monthId} className="card" style={{ marginBottom: '1rem', background: 'rgba(0,0,0,0.2)', border: '1px solid var(--border-color)', padding: '1rem' }}>
                       <h4 style={{ margin: '0 0 1rem 0', color: 'var(--accent-color)' }}>{monthId}</h4>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                        {handled['top_total_lock'] && (
+                        {handled[TOP_TOTAL_LOCK] && (
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'var(--surface-color)', padding: '0.75rem', borderRadius: '8px' }}>
                             <span>Total kostnad (Hela månaden) 🔒</span>
                             <button 
-                              onClick={() => { if (readOnly) { setShowPaywall(true); return; } if (!realUser) { openAuthModal(); return; } onUnlockAccount(monthId, 'top_total_only') }}
+                              onClick={() => { if (readOnly) { setShowPaywall(true); return; } if (!realUser) { openAuthModal(); return; } onUnlockAccount(monthId, TOP_TOTAL_ONLY_ACTION) }}
                               style={{ background: 'rgba(59, 130, 246, 0.2)', color: '#60a5fa', border: '1px solid #3b82f6', padding: '0.4rem 0.8rem', borderRadius: '4px', cursor: 'pointer', fontSize: '0.8rem' }}
                             >
                               🔓 Lås upp
@@ -1231,26 +1211,17 @@ export default function ManageBills({ readOnly }: Props) {
                           </div>
                         )}
                         {Object.keys(handled).map(paymentId => {
-                          if (!handled[paymentId] || paymentId === 'top_total_lock') return null;
+                          if (!handled[paymentId] || paymentId === TOP_TOTAL_LOCK) return null;
                           
                           let label = '';
-                          if (paymentId.startsWith('transfer_')) {
-                            const parts = paymentId.split('_');
-                            const person = state.accounts.find(a => a.id === parts[1]);
-                            const shared = state.accounts.find(a => a.id === parts.slice(2).join('_'));
+                          const parsed = parsePaymentId(paymentId, knownAccountIds);
+                          if (parsed.kind === 'transfer') {
+                            const person = state.accounts.find(a => a.id === parsed.personId);
+                            const shared = state.accounts.find(a => a.id === parsed.sharedId);
                             if (person && shared) label = `${person.name} för över till ${shared.name}`;
-                          } else if (paymentId.startsWith('swish_')) {
-                            const parts = paymentId.split('_');
-                            let fromId, toId;
-                            if (parts.length > 3 && parts[2] === 'to') {
-                               fromId = parts[1];
-                               toId = parts.slice(3).join('_');
-                            } else {
-                               fromId = parts[1];
-                               toId = parts[2];
-                            }
-                            const fromPerson = state.accounts.find(a => a.id === fromId);
-                            const toPerson = state.accounts.find(a => a.id === toId);
+                          } else if (parsed.kind === 'swish') {
+                            const fromPerson = state.accounts.find(a => a.id === parsed.fromId);
+                            const toPerson = state.accounts.find(a => a.id === parsed.toId);
                             if (fromPerson && toPerson) label = `${fromPerson.name} för över till ${toPerson.name}`;
                           }
                           
@@ -1284,7 +1255,7 @@ export default function ManageBills({ readOnly }: Props) {
               <div className="bill-list">
                 {Object.keys(state.privateMonths || {}).sort().reverse().map(monthId => {
                   const mData = state.privateMonths![monthId];
-                  if (!mData.isLocked) return null;
+                  if (!user || !isPrivateMonthLockedForUser(mData, user.id)) return null;
 
                   return (
                     <div key={monthId} className="card" style={{ marginBottom: '1rem', background: 'rgba(0,0,0,0.2)', border: '1px solid var(--border-color)', padding: '1rem' }}>
@@ -1301,7 +1272,7 @@ export default function ManageBills({ readOnly }: Props) {
                   );
                 })}
 
-                {Object.keys(state.privateMonths || {}).length === 0 || !Object.values(state.privateMonths || {}).some(m => m.isLocked) ? (
+                {Object.keys(state.privateMonths || {}).length === 0 || !user || !Object.values(state.privateMonths || {}).some(m => isPrivateMonthLockedForUser(m, user.id)) ? (
                   <div style={{ textAlign: 'center', padding: '1rem', color: 'var(--text-secondary)', background: 'rgba(0,0,0,0.2)', borderRadius: '8px' }}>Inga låsta privata månader hittades.</div>
                 ) : null}
               </div>

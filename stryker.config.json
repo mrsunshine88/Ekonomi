@@ -6,9 +6,8 @@
   },
   "checkers": [],
   "mutate": [
-    "src/engine/rules.ts",
-    "src/engine/calculator.ts",
-    "src/validators.ts"
+    "src/engine/paymentIds.ts",
+    "src/engine/snapshots.ts"
   ],
   "coverageAnalysis": "perTest",
   "timeoutMS": 3000,

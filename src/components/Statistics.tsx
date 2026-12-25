@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import { calculateMonth, calculatePersonMonthlySummary } from '../store';
+import { resolveSharedMonthCalculation, resolvePersonSummaryWithSnapshot } from '../store';
 import type { AppState, CalculationResult } from '../types';
 import { useAuth } from '../AuthContext';
 import { BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, LineChart, Line, LabelList } from 'recharts';
 import { exportToExcel } from '../excel';
 import { calculateLoanProgress, normalizeLoanBreakdown, resolveBillAmount } from '../engine/rules';
+import { isPrivateMonthLockedForUser } from '../engine/snapshots';
 
 import { useStore } from '../store';
 
@@ -60,26 +61,27 @@ export default function Statistics() {
   
   const [viewMode, setViewMode] = useState<'shared' | 'private' | 'inkomst_utgift'>('shared');
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [lowestFetchedYear, setLowestFetchedYear] = useState<number | null>(null);
 
   const isPrivate = viewMode === 'private';
   const isIncomeMode = viewMode === 'inkomst_utgift';
   const rawMonthsObj = isPrivate || isIncomeMode ? (state.privateMonths || {}) : state.months;
   
-  // 1. DATA FILTERING: Only include locked/handled months
+  // 1. DATA FILTERING: Only include locked/handled months (SE-024: per-user private lock)
   let validMonths: string[];
   if (isIncomeMode) {
     const allIds = new Set([...Object.keys(state.months || {}), ...Object.keys(state.privateMonths || {})]);
     validMonths = Array.from(allIds).filter(monthId => {
       if (isDemoMode) return true;
       const isSharedHandled = Object.values((state.months[monthId] || {}).handledPayments || {}).some(v => v === true);
-      const isPrivateLocked = state.privateMonths?.[monthId]?.isLocked === true;
+      const isPrivateLocked = user ? isPrivateMonthLockedForUser(state.privateMonths?.[monthId], user.id) : false;
       return isSharedHandled || isPrivateLocked;
     });
   } else {
     validMonths = Object.keys(rawMonthsObj).filter(monthId => {
       if (isDemoMode) return true;
       if (isPrivate) {
-        return (rawMonthsObj[monthId] as { isLocked?: boolean }).isLocked === true;
+        return user ? isPrivateMonthLockedForUser(state.privateMonths?.[monthId], user.id) : false;
       } else {
         const handled = rawMonthsObj[monthId].handledPayments || {};
         return Object.values(handled).some(v => v === true);
@@ -90,11 +92,17 @@ export default function Statistics() {
   const sortedMonths = validMonths.sort();
   
   const oldestMonth = sortedMonths.length > 0 ? sortedMonths[0] : null;
-  const oldestYear = oldestMonth ? parseInt(oldestMonth.split('-')[0], 10) : new Date().getFullYear();
+  const oldestLoadedYear = oldestMonth ? parseInt(oldestMonth.split('-')[0], 10) : new Date().getFullYear();
+  // SE-033: Spåra lägsta hämtade år explicit så knappen avancerar förbi tomma mellanår
+  const oldestYear = lowestFetchedYear !== null ? Math.min(lowestFetchedYear, oldestLoadedYear) : oldestLoadedYear;
 
   const handleLoadOlder = async () => {
+    const targetYear = oldestYear - 1;
     setLoadingOlder(true);
-    await loadYear((oldestYear - 1).toString());
+    const loaded = await loadYear(targetYear.toString());
+    if (loaded !== false) {
+      setLowestFetchedYear(targetYear);
+    }
     setLoadingOlder(false);
   };
   
@@ -239,7 +247,7 @@ export default function Statistics() {
   let history: { monthId: string; result: CalculationResult; totalShared: number; sharedDiff: number }[] = [];
   if (!isPrivate) {
     history = sortedMonths.map((monthId, idx) => {
-      const result = calculateMonth(state, monthId);
+      const result = resolveSharedMonthCalculation(state, monthId);
       
       let totalShared = 0;
       Object.values(result.transfersToShared).forEach(targetAcc => {
@@ -248,7 +256,7 @@ export default function Statistics() {
       
       let prevTotalShared = 0;
       if (idx > 0) {
-        const prevResult = calculateMonth(state, sortedMonths[idx - 1]);
+        const prevResult = resolveSharedMonthCalculation(state, sortedMonths[idx - 1]);
         Object.values(prevResult.transfersToShared).forEach(targetAcc => {
           Object.values(targetAcc).forEach(amt => prevTotalShared += amt);
         });
@@ -598,9 +606,9 @@ function InkomstUtgiftView({ state, user: realUser, sortedMonths }: { state: App
     );
   }
 
-  // Bygg upp tidsdata via gemensam beräkningsmotor (inkluderar autogiro & Swish netto, SE-027)
+  // Bygg upp tidsdata via gemensam beräkningsmotor + månadssnapshots (SE-027, SE-107)
   const timeData = [...sortedMonths].map(monthId => {
-    const summary = calculatePersonMonthlySummary(state, monthId, user.id);
+    const summary = resolvePersonSummaryWithSnapshot(state, monthId, user.id);
     const totalIncome = summary?.totalIncome || 0;
     const totalExpense = summary?.totalExpense || 0;
     const leftover = summary?.leftover || 0;

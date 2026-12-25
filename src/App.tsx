@@ -229,15 +229,33 @@ function App() {
   };
 
   const loadYear = useStore(s => s.loadYear);
-  const [loadedYears, setLoadedYears] = useState<Set<string>>(new Set([String(new Date().getFullYear())]));
+  const storeHouseholdId = useStore(s => s.householdId);
+  const loadedYearsRef = useRef<Set<string>>(new Set([String(new Date().getFullYear())]));
+  const loadedYearsContextRef = useRef<string>('');
 
   useEffect(() => {
-    const year = currentMonth.split('-')[0];
-    if (!loadedYears.has(year)) {
-      setLoadedYears(prev => new Set(prev).add(year));
-      loadYear(year);
+    const contextKey = `${isDemoMode ? 'demo' : 'cloud'}:${user?.id || ''}:${storeHouseholdId || ''}`;
+    if (loadedYearsContextRef.current !== contextKey) {
+      loadedYearsContextRef.current = contextKey;
+      loadedYearsRef.current = new Set([String(new Date().getFullYear())]);
     }
-  }, [currentMonth, loadedYears, loadYear]);
+
+    if (isDemoMode || !storeHouseholdId || !user?.id) return;
+
+    const year = currentMonth.split('-')[0];
+    if (loadedYearsRef.current.has(year)) return;
+
+    let cancelled = false;
+    loadYear(year).then((ok) => {
+      if (!cancelled && ok && loadedYearsContextRef.current === contextKey) {
+        loadedYearsRef.current.add(year);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentMonth, isDemoMode, user?.id, storeHouseholdId, loadYear]);
 
   if (loading) return <div style={{ color: 'white', padding: '2rem', textAlign: 'center' }}>Laddar...</div>;
 

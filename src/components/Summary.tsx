@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { useStore, calculateMonth } from '../store';
+import { useStore, resolveSharedMonthCalculation } from '../store';
 import { isBillMissingInMonth } from '../engine/rules';
+import { buildSwishPaymentId, buildTransferPaymentId } from '../engine/paymentIds';
 
 const formatPersonName = (rawName: string) => {
   let name = rawName.replace(/\bkontot?\b/gi, '').trim();
@@ -22,7 +23,7 @@ export default function Summary({ currentMonth }: Props) {
   const state = useStore(s => s.state);
   const togglePaymentStatus = useStore(s => s.togglePaymentStatus);
   const monthData = state.months[currentMonth] || { monthId: currentMonth, billAmounts: {}, handledPayments: {} };
-  const result = calculateMonth(state, currentMonth);
+  const result = resolveSharedMonthCalculation(state, currentMonth);
   const showTransfers = state.settings?.showTransferSummary === true;
   const showSwishes = state.settings?.showSwishSummary === true;
   const enableManagementButtons = state.settings?.enableManagementButtons !== false;
@@ -96,7 +97,7 @@ export default function Summary({ currentMonth }: Props) {
               const sharedAcc = state.accounts.find(a => a.id === sharedId);
               if (!sharedAcc) return null;
 
-              const paymentId = `transfer_${personId}_${sharedId}`;
+              const paymentId = buildTransferPaymentId(personId, sharedId);
               const isPaid = handled[paymentId];
 
               return (
@@ -134,11 +135,7 @@ export default function Summary({ currentMonth }: Props) {
             const fromPerson = state.accounts.find(a => a.id === swish.fromId);
             const toPerson = state.accounts.find(a => a.id === swish.toId);
             
-            let paymentId = `swish_${swish.fromId}_to_${swish.toId}`;
-            // migration compatibility
-            if (swish.fromId === 'andreas' && swish.toId === 'helena') paymentId = 'swish_andreas_helena';
-            if (swish.fromId === 'helena' && swish.toId === 'andreas') paymentId = 'swish_helena_andreas';
-
+            const paymentId = buildSwishPaymentId(swish.fromId, swish.toId);
             const isPaid = handled[paymentId];
 
             return (

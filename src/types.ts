@@ -26,6 +26,28 @@ export interface BillDefinition {
   endMonth?: string; // YYYY-MM
 }
 
+export interface SharedMonthLockSnapshot {
+  version: 1;
+  monthId: string;
+  capturedAt: string;
+  totalShared: number;
+  billAmounts: Record<string, number>;
+  calculation: CalculationResult;
+  personSummaries: Record<string, {
+    totalIncome: number;
+    sharedExpense: number;
+  }>;
+}
+
+export interface PrivateMonthLockSnapshot {
+  version: 1;
+  monthId: string;
+  userId: string;
+  capturedAt: string;
+  billAmounts: Record<string, number>;
+  totalPrivateCost: number;
+}
+
 export interface MonthData {
   monthId: string; // YYYY-MM
   billAmounts: Record<string, number>; // billId -> amount
@@ -34,6 +56,7 @@ export interface MonthData {
   billFee?: Record<string, number>; // billId -> fee
   handledPayments?: Record<string, boolean>; // paymentId -> true/false
   confirmedAnomalies?: Record<string, boolean>; // billId -> true/false
+  lockSnapshot?: SharedMonthLockSnapshot;
 }
 
 export interface PrivateBill {
@@ -62,6 +85,8 @@ export interface PrivateMonthData {
   handledPayments?: Record<string, boolean>;
   confirmedAnomalies?: Record<string, boolean>;
   isLocked?: boolean;
+  lockedByUser?: Record<string, boolean>;
+  lockSnapshotsByUser?: Record<string, PrivateMonthLockSnapshot>;
 }
 
 export interface Profile {

@@ -1,5 +1,5 @@
 
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { useAuth } from '../AuthContext';
 import { useStore } from '../store';
 import {
@@ -9,6 +9,7 @@ import {
   normalizeLoanBreakdown,
   resolveBillAmount
 } from '../engine/rules';
+import { isPrivateMonthLockedForUser } from '../engine/snapshots';
 
 interface Props {
   currentMonth: string;
@@ -26,18 +27,16 @@ export default function PrivateView({ currentMonth }: Props) {
   
   const [selectedUserId, setSelectedUserId] = useState<string>(user?.id || '');
 
-  useEffect(() => {
-    if (user && !selectedUserId) {
-      setSelectedUserId(user.id);
-    }
-  }, [user, selectedUserId]);
-
   if (!user) return <div style={{ color: '#fff', textAlign: 'center', marginTop: '2rem' }}>Logga in för att se dina privata utgifter.</div>;
-
-  const activeUserId = selectedUserId || user.id;
 
   const householdProfiles = state.householdProfiles || [];
   const visibleProfiles = householdProfiles.filter(p => p.id === user.id || p.share_private_economy);
+
+  // SE-031: Derivera giltigt activeUserId så kontobyte eller utgång ur demo aldrig fastnar på gammalt ID
+  const activeUserId =
+    selectedUserId && visibleProfiles.some(p => p.id === selectedUserId)
+      ? selectedUserId
+      : user.id;
   const isViewingOther = activeUserId !== user.id;
 
   const monthData = state.privateMonths?.[currentMonth] || { monthId: currentMonth, billAmounts: {}, handledPayments: {} };
@@ -46,7 +45,7 @@ export default function PrivateView({ currentMonth }: Props) {
     .filter(b => b.userId === activeUserId && isBillActiveInMonth(b, currentMonth, monthData))
     .sort((a, b) => a.name.localeCompare(b.name, 'sv'));
   
-  const isLocked = isViewingOther || (monthData.isLocked || false);
+  const isLocked = isViewingOther || isPrivateMonthLockedForUser(monthData, activeUserId);
 
   const totalPrivateCost = myBills.reduce((acc, bill) => {
     return acc + resolveBillAmount(bill, currentMonth, monthData);

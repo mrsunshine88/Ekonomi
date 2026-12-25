@@ -8,6 +8,7 @@ import {
   resolveBillAmount,
   resolvePersonIncomes
 } from '../engine/rules';
+import { getLockedAccountIds, TOP_TOTAL_LOCK } from '../engine/paymentIds';
 import OnboardingWizard from './OnboardingWizard';
 import PaywallModal from './PaywallModal';
 import { useState } from 'react';
@@ -46,31 +47,9 @@ export default function MonthView({ currentMonth, readOnly }: Props) {
 
   const monthData = state.months[currentMonth] || { monthId: currentMonth, billAmounts: {}, handledPayments: {} };
   
-  // Calculate locked accounts
+  // Calculate locked accounts (SE-023: central paymentId parser)
   const handled = monthData.handledPayments || {};
-  const lockedAccounts = new Set<string>();
-  Object.keys(handled).forEach(paymentId => {
-    if (handled[paymentId]) {
-      if (paymentId === 'top_total_lock') {
-        state.accounts.forEach(acc => lockedAccounts.add(acc.id));
-      } else if (paymentId.startsWith('transfer_')) {
-        const parts = paymentId.split('_');
-        const personId = parts[1];
-        const sharedId = parts.slice(2).join('_');
-        lockedAccounts.add(personId);
-        lockedAccounts.add(sharedId);
-      } else if (paymentId.startsWith('swish_')) {
-        const parts = paymentId.split('_');
-        if (parts.length > 3 && parts[2] === 'to') {
-            lockedAccounts.add(parts[1]);
-            lockedAccounts.add(parts.slice(3).join('_'));
-        } else {
-            lockedAccounts.add(parts[1]);
-            lockedAccounts.add(parts[2]);
-        }
-      }
-    }
-  });
+  const lockedAccounts = getLockedAccountIds(handled, state.accounts);
 
   const validAccountIds = new Set(state.accounts.map(a => a.id));
   const totalSum = state.bills.reduce((acc, bill) => {
@@ -340,15 +319,15 @@ export default function MonthView({ currentMonth, readOnly }: Props) {
           </div>
           {state.settings?.enableManagementButtons !== false && (
             <button
-              onClick={() => handleTogglePayment(currentMonth, 'top_total_lock')}
+              onClick={() => handleTogglePayment(currentMonth, TOP_TOTAL_LOCK)}
               style={{
                  marginTop: '1rem',
-                 background: handled['top_total_lock'] ? 'var(--success-color)' : 'transparent',
-                 color: handled['top_total_lock'] ? '#fff' : 'var(--text-secondary)',
-                 border: handled['top_total_lock'] ? '2px solid var(--success-color)' : '2px solid var(--text-secondary)',
+                 background: handled[TOP_TOTAL_LOCK] ? 'var(--success-color)' : 'transparent',
+                 color: handled[TOP_TOTAL_LOCK] ? '#fff' : 'var(--text-secondary)',
+                 border: handled[TOP_TOTAL_LOCK] ? '2px solid var(--success-color)' : '2px solid var(--text-secondary)',
                  padding: '0.5rem 1.5rem',
                  borderRadius: '20px',
-                 cursor: handled['top_total_lock'] ? 'default' : 'pointer',
+                 cursor: handled[TOP_TOTAL_LOCK] ? 'default' : 'pointer',
                  fontWeight: 600,
                  fontSize: '0.9rem',
                  display: 'inline-flex',
@@ -356,9 +335,9 @@ export default function MonthView({ currentMonth, readOnly }: Props) {
                  justifyContent: 'center',
                  gap: '0.5rem'
               }}
-              disabled={handled['top_total_lock']}
+              disabled={handled[TOP_TOTAL_LOCK]}
             >
-              {handled['top_total_lock'] ? '🔒 Låst' : '✅ Markera som klar'}
+              {handled[TOP_TOTAL_LOCK] ? '🔒 Låst' : '✅ Markera som klar'}
             </button>
           )}
         </div>

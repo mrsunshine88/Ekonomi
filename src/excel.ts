@@ -1,7 +1,7 @@
 import * as ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
 import type { AppState, Profile } from './types';
-import { calculateMonth, calculatePersonMonthlySummary } from './store';
+import { resolveSharedMonthCalculation, resolvePersonSummaryWithSnapshot } from './store';
 import { resolveBillAmount } from './engine/rules';
 import { sanitizeLocalStorageForGdpr } from './utils/gdprSanitizer';
 
@@ -160,7 +160,7 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
 
   let r2Count = 1;
   sortedMonths.forEach(monthId => {
-    const result = calculateMonth(state, monthId);
+    const result = resolveSharedMonthCalculation(state, monthId);
     
     // Gemensamma konton överföringar
     Object.keys(result.transfersToShared).forEach(personId => {
@@ -300,7 +300,7 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
       let r4Count = 1;
 
       incomeMonths.forEach(monthId => {
-        const summary = calculatePersonMonthlySummary(state, monthId, userId);
+        const summary = resolvePersonSummaryWithSnapshot(state, monthId, userId);
         const totalIncome = summary?.totalIncome || 0;
         const totalExpense = summary?.totalExpense || 0;
         const leftover = summary?.leftover || 0;

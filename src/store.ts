@@ -6,7 +6,46 @@ import toast from 'react-hot-toast';
 import * as Sentry from '@sentry/react';
 import { runRelationalMigration } from './migrateToRelational';
 import { safeParseAmount, safeParseBill, safeParseAccount, safeParsePrivateBill } from './validators';
-import { normalizeLoanBreakdown } from './engine/rules';
+import { isBillActiveInMonth, normalizeLoanBreakdown, resolveBillAmount } from './engine/rules';
+import { getLockedAccountIds, getPaymentIdsToUnlock } from './engine/paymentIds';
+import {
+  createPrivateMonthSnapshot,
+  createSharedMonthSnapshot,
+  hasActiveSharedLock,
+  isPrivateMonthLockedForUser
+} from './engine/snapshots';
+import type { MonthData, PrivateMonthData, PrivateMonthLockSnapshot, SharedMonthLockSnapshot } from './types';
+
+const isOptionalTableMissingError = (error: { code?: string; message?: string } | null | undefined): boolean => {
+  if (!error) return false;
+  if (error.code === '42P01' || error.code === 'PGRST205') return true;
+  const msg = (error.message || '').toLowerCase();
+  return msg.includes('does not exist') || msg.includes('could not find the table');
+};
+
+const cloneMonthData = (monthId: string, existing?: MonthData): MonthData => ({
+  monthId,
+  billAmounts: { ...(existing?.billAmounts || {}) },
+  billAmortization: existing?.billAmortization ? { ...existing.billAmortization } : undefined,
+  billInterest: existing?.billInterest ? { ...existing.billInterest } : undefined,
+  billFee: existing?.billFee ? { ...existing.billFee } : undefined,
+  handledPayments: { ...(existing?.handledPayments || {}) },
+  confirmedAnomalies: { ...(existing?.confirmedAnomalies || {}) },
+  lockSnapshot: existing?.lockSnapshot
+});
+
+const clonePrivateMonthData = (monthId: string, existing?: PrivateMonthData): PrivateMonthData => ({
+  monthId,
+  billAmounts: { ...(existing?.billAmounts || {}) },
+  billAmortization: existing?.billAmortization ? { ...existing.billAmortization } : undefined,
+  billInterest: existing?.billInterest ? { ...existing.billInterest } : undefined,
+  billFee: existing?.billFee ? { ...existing.billFee } : undefined,
+  handledPayments: existing?.handledPayments ? { ...existing.handledPayments } : undefined,
+  confirmedAnomalies: { ...(existing?.confirmedAnomalies || {}) },
+  isLocked: existing?.isLocked,
+  lockedByUser: existing?.lockedByUser ? { ...existing.lockedByUser } : undefined,
+  lockSnapshotsByUser: existing?.lockSnapshotsByUser ? { ...existing.lockSnapshotsByUser } : undefined
+});
 
 const DEFAULT_ACCOUNTS: Account[] = [
   { id: 'shared_1', name: 'Gemensamt konto', type: 'shared', transferMethod: 'transfer' },
@@ -84,7 +123,7 @@ interface StoreState {
   removeIncome: (id: string) => Promise<void>;
 
   initCloud: (householdId: string | null, userId: string | null) => void;
-  loadYear: (year: string) => Promise<void>;
+  loadYear: (year: string) => Promise<boolean>;
   cleanup: () => void;
   
   updateBillAmount: (monthId: string, billId: string, amount: number, amortization?: number) => Promise<void>;
@@ -177,37 +216,44 @@ export const useStore = create<StoreState>((set, get) => ({
     const loadCloud = async () => {
       if (!isCurrentCloudSession()) return;
 
-      const { data: accCheck } = await supabase.from('accounts').select('id').eq('household_id', householdId).limit(1);
+      const { data: accCheck, error: accCheckError } = await supabase.from('accounts').select('id').eq('household_id', householdId).limit(1);
       if (!isCurrentCloudSession()) return;
 
-      if (!accCheck || accCheck.length === 0) {
+      if (!accCheckError && (!accCheck || accCheck.length === 0)) {
         const { data: hh } = await supabase.from('households').select('state_json').eq('id', householdId).single();
         if (!isCurrentCloudSession()) return;
         if (hh && hh.state_json && Object.keys(hh.state_json).length > 0) {
-          await runRelationalMigration(householdId, userId);
+          try {
+            await runRelationalMigration(householdId, userId);
+          } catch (migErr) {
+            console.error('Relational migration error:', migErr);
+            Sentry.captureException(migErr);
+          }
           if (!isCurrentCloudSession()) return;
         }
       }
 
-      // 2. Fetch all relational data
+      // 2. Fetch all relational data (incl. optional Stage 4 lock snapshots)
       const currentYear = new Date().getFullYear();
       const lastYearDec = `${currentYear - 1}-12`;
 
       const [
-        { data: accounts },
-        { data: bills },
-        { data: monthBillAmounts },
-        { data: monthHandledPayments },
-        { data: monthConfirmedAnomalies },
-        { data: privateBills },
-        { data: privateMonthAmounts },
-        { data: privateMonthLocks },
-        { data: privateMonthAnomalies },
+        { data: accounts, error: accountsError },
+        { data: bills, error: billsError },
+        { data: monthBillAmounts, error: monthBillAmountsError },
+        { data: monthHandledPayments, error: monthHandledPaymentsError },
+        { data: monthConfirmedAnomalies, error: monthConfirmedAnomaliesError },
+        { data: privateBills, error: privateBillsError },
+        { data: privateMonthAmounts, error: privateMonthAmountsError },
+        { data: privateMonthLocks, error: privateMonthLocksError },
+        { data: privateMonthAnomalies, error: privateMonthAnomaliesError },
         { data: settings },
-        { data: profiles },
+        { data: profiles, error: profilesError },
         { data: householdData, error: householdError },
         { data: globalSettings, error: globalSettingsError },
-        { data: incomesData }
+        { data: incomesData, error: incomesError },
+        { data: sharedSnapshots, error: sharedSnapshotsError },
+        { data: privateSnapshots, error: privateSnapshotsError }
       ] = await Promise.all([
         supabase.from('accounts').select('*').eq('household_id', householdId),
         supabase.from('bills').select('*').eq('household_id', householdId),
@@ -222,10 +268,34 @@ export const useStore = create<StoreState>((set, get) => ({
         supabase.from('profiles').select('id, email, role, share_private_economy, household_id, person_account_id').eq('household_id', householdId),
         supabase.from('households').select('stripe_status').eq('id', householdId).maybeSingle(),
         supabase.from('global_settings').select('value').eq('key', 'paywall_active').maybeSingle(),
-        supabase.from('user_incomes').select('*').eq('household_id', householdId)
+        supabase.from('user_incomes').select('*').eq('household_id', householdId),
+        supabase.from('month_lock_snapshots').select('*').eq('household_id', householdId).gte('month_id', lastYearDec),
+        supabase.from('private_month_lock_snapshots').select('*').eq('household_id', householdId).gte('month_id', lastYearDec)
       ]);
 
-      // 3. Reconstruct AppState
+      if (!isCurrentCloudSession()) return;
+
+      // SE-025: Avbryt och behåll befintligt state om kärnfrågor returnerar databasfel (töm aldrig räkningar/månader vid nätverksfel)
+      const coreError =
+        accountsError ||
+        billsError ||
+        monthBillAmountsError ||
+        monthHandledPaymentsError ||
+        monthConfirmedAnomaliesError ||
+        privateBillsError ||
+        privateMonthAmountsError ||
+        privateMonthLocksError ||
+        privateMonthAnomaliesError ||
+        incomesError;
+
+      if (coreError) {
+        console.error('loadCloud core query error:', coreError);
+        Sentry.captureException(new Error(coreError.message || 'loadCloud failed'));
+        toast.error('Kunde inte hämta senaste hushållsdata. Försök igen om en stund.', { id: 'load-cloud-error' });
+        return;
+      }
+
+      // 3. Reconstruct AppState while preserving older loaded years (< lastYearDec) (SE-025)
       // SE-086: Skriv aldrig över stripeStatus till 'free' om households-frågan misslyckas (skyddar VIP/betalande)
       const prevState = get().state;
       const resolvedStripeStatus = householdError
@@ -235,29 +305,45 @@ export const useStore = create<StoreState>((set, get) => ({
         ? prevState.paywallActive
         : (globalSettings?.value === 'true');
 
+      const preservedMonths: Record<string, MonthData> = {};
+      for (const [mId, mData] of Object.entries(prevState.months || {})) {
+        if (mId < lastYearDec) {
+          preservedMonths[mId] = cloneMonthData(mId, mData);
+        }
+      }
+
+      const preservedPrivateMonths: Record<string, PrivateMonthData> = {};
+      for (const [mId, mData] of Object.entries(prevState.privateMonths || {})) {
+        if (mId < lastYearDec) {
+          preservedPrivateMonths[mId] = clonePrivateMonthData(mId, mData);
+        }
+      }
+
       const newState: AppState = {
         stripeStatus: resolvedStripeStatus,
         paywallActive: resolvedPaywallActive,
-        accounts: accounts ? accounts.map(a => ({ id: a.id, name: a.name, type: a.type, transferMethod: a.transfer_method })) : DEFAULT_ACCOUNTS,
-        bills: bills ? bills.map(b => ({
+        accounts: Array.isArray(accounts)
+          ? accounts.map(a => ({ id: a.id, name: a.name, type: a.type, transferMethod: a.transfer_method }))
+          : DEFAULT_ACCOUNTS,
+        bills: Array.isArray(bills) ? bills.map(b => ({
           id: b.id, name: b.name, accountId: b.account_id, splitType: b.split_type, customSplit: b.custom_split,
           defaultAmount: Number(b.default_amount), interval: b.interval, customMonths: b.custom_months,
           warnIfZero: b.warn_if_zero, isLoan: b.is_loan, totalDebt: b.total_debt ? Number(b.total_debt) : undefined,
           fixedFee: b.fixed_fee ? Number(b.fixed_fee) : 0,
           isArchived: b.is_archived, isAutoTransfer: b.is_auto_transfer || undefined, startMonth: b.start_month, endMonth: b.end_month
         })) : [],
-        months: {},
-        privateBills: privateBills ? privateBills.map(b => ({
+        months: preservedMonths,
+        privateBills: Array.isArray(privateBills) ? privateBills.map(b => ({
           id: b.id, userId: b.user_id, name: b.name, defaultAmount: Number(b.default_amount),
           interval: b.interval, customMonths: b.custom_months, warnIfZero: b.warn_if_zero,
           isShared: b.is_shared, isLoan: b.is_loan, totalDebt: b.total_debt ? Number(b.total_debt) : undefined,
           fixedFee: b.fixed_fee ? Number(b.fixed_fee) : 0,
           isArchived: b.is_archived, startMonth: b.start_month, endMonth: b.end_month
         })) : [],
-        privateMonths: {},
-        householdProfiles: profiles ? profiles.map(p => ({
+        privateMonths: preservedPrivateMonths,
+        householdProfiles: !profilesError && Array.isArray(profiles) ? profiles.map(p => ({
           id: p.id, email: p.email, role: p.role, share_private_economy: p.share_private_economy, person_account_id: p.person_account_id
-        })) : [],
+        })) : (prevState.householdProfiles || []),
         settings: settings ? { 
           showSummary: settings.show_summary, 
           showSwishSummary: settings.show_swish_summary,
@@ -267,12 +353,12 @@ export const useStore = create<StoreState>((set, get) => ({
           showTopTotal: settings.show_top_total,
           showPrivateTopTotal: settings.show_private_top_total
         } : { showSummary: true },
-        incomes: incomesData ? incomesData.map((i: { id: string, user_id: string, name: string, amount: string | number, type: 'fixed' | 'variable', pay_date?: string, include_in_proportional_split?: boolean }) => ({ id: i.id, userId: i.user_id, name: i.name, amount: Number(i.amount), type: i.type, payDate: i.pay_date, includeInProportionalSplit: i.include_in_proportional_split !== false })) : []
+        incomes: Array.isArray(incomesData) ? incomesData.map((i: { id: string, user_id: string, name: string, amount: string | number, type: 'fixed' | 'variable', pay_date?: string, include_in_proportional_split?: boolean }) => ({ id: i.id, userId: i.user_id, name: i.name, amount: Number(i.amount), type: i.type, payDate: i.pay_date, includeInProportionalSplit: i.include_in_proportional_split !== false })) : []
       };
 
-      if (monthBillAmounts) {
+      if (Array.isArray(monthBillAmounts)) {
         monthBillAmounts.forEach(mba => {
-          if (!newState.months[mba.month_id]) newState.months[mba.month_id] = { monthId: mba.month_id, billAmounts: {}, handledPayments: {}, confirmedAnomalies: {} };
+          if (!newState.months[mba.month_id]) newState.months[mba.month_id] = cloneMonthData(mba.month_id);
           newState.months[mba.month_id].billAmounts[mba.bill_id] = Number(mba.amount);
           
           if (mba.amortization !== undefined && mba.amortization !== null) {
@@ -289,22 +375,30 @@ export const useStore = create<StoreState>((set, get) => ({
           }
         });
       }
-      if (monthHandledPayments) {
+      if (Array.isArray(monthHandledPayments)) {
         monthHandledPayments.forEach(mhp => {
-          if (!newState.months[mhp.month_id]) newState.months[mhp.month_id] = { monthId: mhp.month_id, billAmounts: {}, handledPayments: {}, confirmedAnomalies: {} };
-          newState.months[mhp.month_id].handledPayments![mhp.payment_id] = mhp.is_handled;
+          if (!newState.months[mhp.month_id]) newState.months[mhp.month_id] = cloneMonthData(mhp.month_id);
+          newState.months[mhp.month_id].handledPayments![mhp.payment_id] = Boolean(mhp.is_handled);
         });
       }
-      if (monthConfirmedAnomalies) {
+      if (Array.isArray(monthConfirmedAnomalies)) {
         monthConfirmedAnomalies.forEach(mca => {
-          if (!newState.months[mca.month_id]) newState.months[mca.month_id] = { monthId: mca.month_id, billAmounts: {}, handledPayments: {}, confirmedAnomalies: {} };
-          newState.months[mca.month_id].confirmedAnomalies![mca.bill_id] = mca.is_confirmed;
+          if (!newState.months[mca.month_id]) newState.months[mca.month_id] = cloneMonthData(mca.month_id);
+          newState.months[mca.month_id].confirmedAnomalies![mca.bill_id] = Boolean(mca.is_confirmed);
+        });
+      }
+      if (!sharedSnapshotsError && Array.isArray(sharedSnapshots)) {
+        sharedSnapshots.forEach((snap: { month_id: string; snapshot_data: SharedMonthLockSnapshot }) => {
+          if (!newState.months[snap.month_id]) newState.months[snap.month_id] = cloneMonthData(snap.month_id);
+          if (snap.snapshot_data) {
+            newState.months[snap.month_id].lockSnapshot = snap.snapshot_data;
+          }
         });
       }
 
-      if (privateMonthAmounts) {
+      if (Array.isArray(privateMonthAmounts)) {
         privateMonthAmounts.forEach(pma => {
-          if (!newState.privateMonths![pma.month_id]) newState.privateMonths![pma.month_id] = { monthId: pma.month_id, billAmounts: {}, handledPayments: {}, confirmedAnomalies: {} };
+          if (!newState.privateMonths![pma.month_id]) newState.privateMonths![pma.month_id] = clonePrivateMonthData(pma.month_id);
           newState.privateMonths![pma.month_id].billAmounts[pma.bill_id] = Number(pma.amount);
           
           if (pma.amortization !== undefined && pma.amortization !== null) {
@@ -321,16 +415,33 @@ export const useStore = create<StoreState>((set, get) => ({
           }
         });
       }
-      if (privateMonthLocks) {
+      if (Array.isArray(privateMonthLocks)) {
         privateMonthLocks.forEach(pml => {
-          if (!newState.privateMonths![pml.month_id]) newState.privateMonths![pml.month_id] = { monthId: pml.month_id, billAmounts: {}, handledPayments: {}, confirmedAnomalies: {} };
-          newState.privateMonths![pml.month_id].isLocked = pml.is_locked;
+          if (!newState.privateMonths![pml.month_id]) newState.privateMonths![pml.month_id] = clonePrivateMonthData(pml.month_id);
+          if (!newState.privateMonths![pml.month_id].lockedByUser) {
+            newState.privateMonths![pml.month_id].lockedByUser = {};
+          }
+          newState.privateMonths![pml.month_id].lockedByUser![pml.user_id] = Boolean(pml.is_locked);
+          if (pml.user_id === userId) {
+            newState.privateMonths![pml.month_id].isLocked = Boolean(pml.is_locked);
+          }
         });
       }
-      if (privateMonthAnomalies) {
+      if (Array.isArray(privateMonthAnomalies)) {
         privateMonthAnomalies.forEach(pma => {
-          if (!newState.privateMonths![pma.month_id]) newState.privateMonths![pma.month_id] = { monthId: pma.month_id, billAmounts: {}, handledPayments: {}, confirmedAnomalies: {} };
-          newState.privateMonths![pma.month_id].confirmedAnomalies![pma.bill_id] = pma.is_confirmed;
+          if (!newState.privateMonths![pma.month_id]) newState.privateMonths![pma.month_id] = clonePrivateMonthData(pma.month_id);
+          newState.privateMonths![pma.month_id].confirmedAnomalies![pma.bill_id] = Boolean(pma.is_confirmed);
+        });
+      }
+      if (!privateSnapshotsError && Array.isArray(privateSnapshots)) {
+        privateSnapshots.forEach((snap: { month_id: string; user_id: string; snapshot_data: PrivateMonthLockSnapshot }) => {
+          if (!newState.privateMonths![snap.month_id]) newState.privateMonths![snap.month_id] = clonePrivateMonthData(snap.month_id);
+          if (!newState.privateMonths![snap.month_id].lockSnapshotsByUser) {
+            newState.privateMonths![snap.month_id].lockSnapshotsByUser = {};
+          }
+          if (snap.snapshot_data) {
+            newState.privateMonths![snap.month_id].lockSnapshotsByUser![snap.user_id] = snap.snapshot_data;
+          }
         });
       }
 
@@ -338,7 +449,10 @@ export const useStore = create<StoreState>((set, get) => ({
       set({ state: newState, isCloudLoaded: true });
     };
 
-    loadCloud();
+    loadCloud().catch(err => {
+      console.error('Unhandled loadCloud error:', err);
+      Sentry.captureException(err);
+    });
 
     const handleRealtimeUpdate = () => {
       if (!isCurrentCloudSession()) return;
@@ -348,7 +462,10 @@ export const useStore = create<StoreState>((set, get) => ({
       cloudRealtimeDebounceTimer = setTimeout(() => {
         cloudRealtimeDebounceTimer = null;
         if (!isCurrentCloudSession()) return;
-        loadCloud();
+        loadCloud().catch(err => {
+          console.error('Unhandled realtime loadCloud error:', err);
+          Sentry.captureException(err);
+        });
       }, 500);
     };
 
@@ -361,10 +478,12 @@ export const useStore = create<StoreState>((set, get) => ({
       .on('postgres_changes', { event: '*', schema: 'public', table: 'month_bill_amounts', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'month_handled_payments', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'month_confirmed_anomalies', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'month_lock_snapshots', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'private_bills', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'private_month_amounts', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'private_month_locks', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'private_month_anomalies', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'private_month_lock_snapshots', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'household_settings', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'user_incomes', filter: `household_id=eq.${householdId}` }, handleRealtimeUpdate)
@@ -374,28 +493,32 @@ export const useStore = create<StoreState>((set, get) => ({
   },
 
   loadYear: async (year: string) => {
-    if (get().isDemoMode) return;
+    if (get().isDemoMode) return false;
     const { householdId, userId } = get();
-    if (!householdId || !userId) return;
+    if (!householdId || !userId) return false;
     const myGeneration = cloudSessionGeneration;
 
     const start = `${year}-01`;
     const end = `${year}-12`;
 
     const [
-      { data: monthBillAmounts },
-      { data: monthHandledPayments },
-      { data: monthConfirmedAnomalies },
-      { data: privateMonthAmounts },
-      { data: privateMonthLocks },
-      { data: privateMonthAnomalies }
+      { data: monthBillAmounts, error: mbaErr },
+      { data: monthHandledPayments, error: mhpErr },
+      { data: monthConfirmedAnomalies, error: mcaErr },
+      { data: privateMonthAmounts, error: pmaErr },
+      { data: privateMonthLocks, error: pmlErr },
+      { data: privateMonthAnomalies, error: pmAnomErr },
+      { data: sharedSnapshots, error: sharedSnapErr },
+      { data: privateSnapshots, error: privSnapErr }
     ] = await Promise.all([
       supabase.from('month_bill_amounts').select('*').eq('household_id', householdId).gte('month_id', start).lte('month_id', end),
       supabase.from('month_handled_payments').select('*').eq('household_id', householdId).gte('month_id', start).lte('month_id', end),
       supabase.from('month_confirmed_anomalies').select('*').eq('household_id', householdId).gte('month_id', start).lte('month_id', end),
       supabase.from('private_month_amounts').select('*').eq('household_id', householdId).gte('month_id', start).lte('month_id', end),
       supabase.from('private_month_locks').select('*').eq('household_id', householdId).gte('month_id', start).lte('month_id', end),
-      supabase.from('private_month_anomalies').select('*').eq('household_id', householdId).gte('month_id', start).lte('month_id', end)
+      supabase.from('private_month_anomalies').select('*').eq('household_id', householdId).gte('month_id', start).lte('month_id', end),
+      supabase.from('month_lock_snapshots').select('*').eq('household_id', householdId).gte('month_id', start).lte('month_id', end),
+      supabase.from('private_month_lock_snapshots').select('*').eq('household_id', householdId).gte('month_id', start).lte('month_id', end)
     ]);
 
     if (
@@ -404,80 +527,113 @@ export const useStore = create<StoreState>((set, get) => ({
       get().userId !== userId ||
       get().isDemoMode
     ) {
-      return;
+      return false;
+    }
+
+    const coreErr = mbaErr || mhpErr || mcaErr || pmaErr || pmlErr || pmAnomErr;
+    if (coreErr) {
+      console.error('loadYear error:', coreErr);
+      toast.error(`Kunde inte hämta data för ${year}.`, { id: `load-year-err-${year}` });
+      return false;
     }
 
     const latestState = get().state;
-    const newState = { ...latestState, months: { ...latestState.months }, privateMonths: { ...latestState.privateMonths } };
+    const nextMonths: Record<string, MonthData> = { ...latestState.months };
+    const nextPrivateMonths: Record<string, PrivateMonthData> = { ...(latestState.privateMonths || {}) };
+    const ensureMonth = (mId: string): MonthData => {
+      if (!nextMonths[mId] || nextMonths[mId] === latestState.months[mId]) {
+        nextMonths[mId] = cloneMonthData(mId, latestState.months[mId]);
+      }
+      return nextMonths[mId];
+    };
+    const ensurePrivateMonth = (mId: string): PrivateMonthData => {
+      if (!nextPrivateMonths[mId] || nextPrivateMonths[mId] === latestState.privateMonths?.[mId]) {
+        nextPrivateMonths[mId] = clonePrivateMonthData(mId, latestState.privateMonths?.[mId]);
+      }
+      return nextPrivateMonths[mId];
+    };
 
-    if (monthBillAmounts) {
+    if (Array.isArray(monthBillAmounts)) {
       monthBillAmounts.forEach(mba => {
-        if (!newState.months[mba.month_id]) newState.months[mba.month_id] = { monthId: mba.month_id, billAmounts: {}, handledPayments: {}, confirmedAnomalies: {} };
-        newState.months[mba.month_id].billAmounts[mba.bill_id] = Number(mba.amount);
-        
+        const m = ensureMonth(mba.month_id);
+        m.billAmounts[mba.bill_id] = Number(mba.amount);
         if (mba.amortization !== undefined && mba.amortization !== null) {
-          if (!newState.months[mba.month_id].billAmortization) newState.months[mba.month_id].billAmortization = {};
-          newState.months[mba.month_id].billAmortization![mba.bill_id] = Number(mba.amortization);
+          if (!m.billAmortization) m.billAmortization = {};
+          m.billAmortization[mba.bill_id] = Number(mba.amortization);
         }
         if (mba.interest !== undefined && mba.interest !== null) {
-          if (!newState.months[mba.month_id].billInterest) newState.months[mba.month_id].billInterest = {};
-          newState.months[mba.month_id].billInterest![mba.bill_id] = Number(mba.interest);
+          if (!m.billInterest) m.billInterest = {};
+          m.billInterest[mba.bill_id] = Number(mba.interest);
         }
         if (mba.fee !== undefined && mba.fee !== null) {
-          if (!newState.months[mba.month_id].billFee) newState.months[mba.month_id].billFee = {};
-          newState.months[mba.month_id].billFee![mba.bill_id] = Number(mba.fee);
+          if (!m.billFee) m.billFee = {};
+          m.billFee[mba.bill_id] = Number(mba.fee);
         }
       });
     }
-    if (monthHandledPayments) {
+    if (Array.isArray(monthHandledPayments)) {
       monthHandledPayments.forEach(mhp => {
-        if (!newState.months[mhp.month_id]) newState.months[mhp.month_id] = { monthId: mhp.month_id, billAmounts: {}, handledPayments: {}, confirmedAnomalies: {} };
-        if (!newState.months[mhp.month_id].handledPayments) newState.months[mhp.month_id].handledPayments = {};
-        newState.months[mhp.month_id].handledPayments![mhp.payment_id] = mhp.is_handled;
+        const m = ensureMonth(mhp.month_id);
+        m.handledPayments![mhp.payment_id] = Boolean(mhp.is_handled);
       });
     }
-    if (monthConfirmedAnomalies) {
+    if (Array.isArray(monthConfirmedAnomalies)) {
       monthConfirmedAnomalies.forEach(mca => {
-        if (!newState.months[mca.month_id]) newState.months[mca.month_id] = { monthId: mca.month_id, billAmounts: {}, handledPayments: {}, confirmedAnomalies: {} };
-        if (!newState.months[mca.month_id].confirmedAnomalies) newState.months[mca.month_id].confirmedAnomalies = {};
-        newState.months[mca.month_id].confirmedAnomalies![mca.bill_id] = true;
+        const m = ensureMonth(mca.month_id);
+        m.confirmedAnomalies![mca.bill_id] = Boolean(mca.is_confirmed);
+      });
+    }
+    if (!sharedSnapErr && Array.isArray(sharedSnapshots)) {
+      sharedSnapshots.forEach((snap: { month_id: string; snapshot_data: SharedMonthLockSnapshot }) => {
+        const m = ensureMonth(snap.month_id);
+        if (snap.snapshot_data) m.lockSnapshot = snap.snapshot_data;
       });
     }
 
-    if (privateMonthAmounts) {
+    if (Array.isArray(privateMonthAmounts)) {
       privateMonthAmounts.forEach(pma => {
-        if (!newState.privateMonths[pma.month_id]) newState.privateMonths[pma.month_id] = { monthId: pma.month_id, billAmounts: {}, isLocked: false, confirmedAnomalies: {} };
-        newState.privateMonths[pma.month_id].billAmounts[pma.bill_id] = Number(pma.amount);
-        
+        const pm = ensurePrivateMonth(pma.month_id);
+        pm.billAmounts[pma.bill_id] = Number(pma.amount);
         if (pma.amortization !== undefined && pma.amortization !== null) {
-          if (!newState.privateMonths[pma.month_id].billAmortization) newState.privateMonths[pma.month_id].billAmortization = {};
-          newState.privateMonths[pma.month_id].billAmortization![pma.bill_id] = Number(pma.amortization);
+          if (!pm.billAmortization) pm.billAmortization = {};
+          pm.billAmortization[pma.bill_id] = Number(pma.amortization);
         }
         if (pma.interest !== undefined && pma.interest !== null) {
-          if (!newState.privateMonths[pma.month_id].billInterest) newState.privateMonths[pma.month_id].billInterest = {};
-          newState.privateMonths[pma.month_id].billInterest![pma.bill_id] = Number(pma.interest);
+          if (!pm.billInterest) pm.billInterest = {};
+          pm.billInterest[pma.bill_id] = Number(pma.interest);
         }
         if (pma.fee !== undefined && pma.fee !== null) {
-          if (!newState.privateMonths[pma.month_id].billFee) newState.privateMonths[pma.month_id].billFee = {};
-          newState.privateMonths[pma.month_id].billFee![pma.bill_id] = Number(pma.fee);
+          if (!pm.billFee) pm.billFee = {};
+          pm.billFee[pma.bill_id] = Number(pma.fee);
         }
       });
     }
-    if (privateMonthLocks) {
+    if (Array.isArray(privateMonthLocks)) {
       privateMonthLocks.forEach(pml => {
-        if (!newState.privateMonths[pml.month_id]) newState.privateMonths[pml.month_id] = { monthId: pml.month_id, billAmounts: {}, isLocked: false, confirmedAnomalies: {} };
-        newState.privateMonths[pml.month_id].isLocked = pml.is_locked;
+        const pm = ensurePrivateMonth(pml.month_id);
+        if (!pm.lockedByUser) pm.lockedByUser = {};
+        pm.lockedByUser[pml.user_id] = Boolean(pml.is_locked);
+        if (pml.user_id === userId) {
+          pm.isLocked = Boolean(pml.is_locked);
+        }
       });
     }
-    if (privateMonthAnomalies) {
+    if (Array.isArray(privateMonthAnomalies)) {
       privateMonthAnomalies.forEach(pma => {
-        if (!newState.privateMonths[pma.month_id]) newState.privateMonths[pma.month_id] = { monthId: pma.month_id, billAmounts: {}, isLocked: false, confirmedAnomalies: {} };
-        if (!newState.privateMonths[pma.month_id].confirmedAnomalies) newState.privateMonths[pma.month_id].confirmedAnomalies = {};
-        newState.privateMonths[pma.month_id].confirmedAnomalies![pma.bill_id] = true;
+        const pm = ensurePrivateMonth(pma.month_id);
+        pm.confirmedAnomalies![pma.bill_id] = Boolean(pma.is_confirmed);
+      });
+    }
+    if (!privSnapErr && Array.isArray(privateSnapshots)) {
+      privateSnapshots.forEach((snap: { month_id: string; user_id: string; snapshot_data: PrivateMonthLockSnapshot }) => {
+        const pm = ensurePrivateMonth(snap.month_id);
+        if (!pm.lockSnapshotsByUser) pm.lockSnapshotsByUser = {};
+        if (snap.snapshot_data) pm.lockSnapshotsByUser[snap.user_id] = snap.snapshot_data;
       });
     }
 
-    set({ state: newState });
+    set({ state: { ...latestState, months: nextMonths, privateMonths: nextPrivateMonths } });
+    return true;
   },
 
   updateBillAmount: async (monthId, billId, amount, inputAmortization) => {
@@ -489,10 +645,17 @@ export const useStore = create<StoreState>((set, get) => ({
     }
     const validatedAmount = parseRes.data;
 
-    const prevState = get().state;
     const { householdId, state } = get();
-    
+    const monthData = state.months[monthId] || { monthId, billAmounts: {}, handledPayments: {} };
     const bill = state.bills.find(b => b.id === billId);
+
+    // SE-107: Skydda låsta konton/månader mot samtidiga skrivningar
+    const lockedAccounts = getLockedAccountIds(monthData.handledPayments, state.accounts);
+    if (bill && lockedAccounts.has(bill.accountId)) {
+      toast.error('Kontot är låst för denna månad. Lås upp kontot först.', { id: 'locked-account' });
+      return;
+    }
+
     const loan = bill?.isLoan
       ? normalizeLoanBreakdown(validatedAmount, inputAmortization, bill.fixedFee)
       : { amount: validatedAmount, amortization: validatedAmount, fee: 0, interest: 0 };
@@ -500,7 +663,13 @@ export const useStore = create<StoreState>((set, get) => ({
     const fee = loan.fee;
     const interest = loan.interest;
 
-    const monthData = state.months[monthId] || { monthId, billAmounts: {}, handledPayments: {} };
+    // Fältspecifik rollback-snapshot för just detta billId (EM-23 / SE-030)
+    const hadPrevAmount = Object.prototype.hasOwnProperty.call(monthData.billAmounts, billId);
+    const prevAmount = monthData.billAmounts[billId];
+    const prevAmort = monthData.billAmortization?.[billId];
+    const prevInterest = monthData.billInterest?.[billId];
+    const prevFee = monthData.billFee?.[billId];
+
     set({ state: { ...state, months: { ...state.months, [monthId]: { ...monthData, 
       billAmounts: { ...monthData.billAmounts, [billId]: validatedAmount },
       billAmortization: { ...(monthData.billAmortization||{}), [billId]: amort },
@@ -511,7 +680,43 @@ export const useStore = create<StoreState>((set, get) => ({
     if (householdId) {
       await safeDb(
         supabase.from('month_bill_amounts').upsert({ household_id: householdId, month_id: monthId, bill_id: billId, amount: validatedAmount, amortization: amort, interest: interest, fee: fee }, { onConflict: 'household_id,month_id,bill_id' }),
-        () => set({ state: prevState })
+        () => {
+          const latest = get().state;
+          const latestMonth = latest.months[monthId];
+          if (!latestMonth) return;
+          // Rulla bara tillbaka om fältet inte redan skrivits över av en senare lyckad uppdatering
+          if (latestMonth.billAmounts[billId] !== validatedAmount || latestMonth.billAmortization?.[billId] !== amort) {
+            return;
+          }
+          const nextBillAmounts = { ...latestMonth.billAmounts };
+          if (hadPrevAmount) nextBillAmounts[billId] = prevAmount;
+          else delete nextBillAmounts[billId];
+          const nextAmort = { ...(latestMonth.billAmortization || {}) };
+          if (prevAmort !== undefined) nextAmort[billId] = prevAmort;
+          else delete nextAmort[billId];
+          const nextInterest = { ...(latestMonth.billInterest || {}) };
+          if (prevInterest !== undefined) nextInterest[billId] = prevInterest;
+          else delete nextInterest[billId];
+          const nextFee = { ...(latestMonth.billFee || {}) };
+          if (prevFee !== undefined) nextFee[billId] = prevFee;
+          else delete nextFee[billId];
+
+          set({
+            state: {
+              ...latest,
+              months: {
+                ...latest.months,
+                [monthId]: {
+                  ...latestMonth,
+                  billAmounts: nextBillAmounts,
+                  billAmortization: nextAmort,
+                  billInterest: nextInterest,
+                  billFee: nextFee
+                }
+              }
+            }
+          });
+        }
       );
     }
   },
@@ -520,20 +725,28 @@ export const useStore = create<StoreState>((set, get) => ({
     if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
     
     const currentMonth = new Date().toISOString().slice(0, 7);
-    const { householdId, state } = get();
-    if (!householdId) return;
+    const { householdId, state, isDemoMode } = get();
+    if (!isDemoMode && !householdId) return;
 
     const newBills = payments.map(p => ({
       id: crypto.randomUUID(),
       ...p,
       startMonth: currentMonth
     }));
+    const insertedIds = new Set<string>(newBills.map(b => b.id));
 
     set({ state: { ...state, bills: [...state.bills, ...newBills] } });
 
-    if (get().isDemoMode) return;
+    if (isDemoMode) {
+      await get().updateSettings({
+        showTopTotal: true,
+        showSwishSummary: false,
+        showTransferSummary: false
+      });
+      return;
+    }
 
-    await safeDb(
+    const { error } = await safeDb(
       supabase.from('bills').insert(newBills.map(b => ({
         household_id: householdId,
         id: b.id,
@@ -548,8 +761,13 @@ export const useStore = create<StoreState>((set, get) => ({
         is_loan: b.isLoan,
         custom_months: b.customMonths
       }))),
-      () => set({ state })
+      () => {
+        const latest = get().state;
+        set({ state: { ...latest, bills: latest.bills.filter(b => !insertedIds.has(b.id)) } });
+      }
     );
+
+    if (error) return;
 
     await get().updateSettings({ 
       showTopTotal: true, 
@@ -577,17 +795,31 @@ export const useStore = create<StoreState>((set, get) => ({
     set({ state: { ...state, bills: [...state.bills, validBill] } });
     if (get().isDemoMode) return;
     if (householdId) {
-      await safeDb(supabase.from('bills').insert({ id: validBill.id, household_id: householdId, name: validBill.name, account_id: validBill.accountId, split_type: validBill.splitType, custom_split: validBill.customSplit, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_loan: validBill.isLoan, total_debt: validBill.totalDebt, fixed_fee: validBill.fixedFee, is_auto_transfer: validBill.isAutoTransfer, start_month: validBill.startMonth, end_month: validBill.endMonth }));
+      await safeDb(
+        supabase.from('bills').insert({ id: validBill.id, household_id: householdId, name: validBill.name, account_id: validBill.accountId, split_type: validBill.splitType, custom_split: validBill.customSplit, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_loan: validBill.isLoan, total_debt: validBill.totalDebt, fixed_fee: validBill.fixedFee, is_auto_transfer: validBill.isAutoTransfer, start_month: validBill.startMonth, end_month: validBill.endMonth }),
+        () => {
+          const latest = get().state;
+          set({ state: { ...latest, bills: latest.bills.filter(b => b.id !== validBill.id) } });
+        }
+      );
     }
   },
 
   removeBill: async (billId) => {
     if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
     const { householdId, state } = get();
+    const prevBill = state.bills.find(b => b.id === billId);
     set({ state: { ...state, bills: state.bills.map(b => b.id === billId ? { ...b, isArchived: true } : b) } });
     if (get().isDemoMode) return;
     if (householdId) {
-      await safeDb(supabase.from('bills').update({ is_archived: true }).eq('id', billId).eq('household_id', householdId));
+      await safeDb(
+        supabase.from('bills').update({ is_archived: true }).eq('id', billId).eq('household_id', householdId),
+        () => {
+          if (!prevBill) return;
+          const latest = get().state;
+          set({ state: { ...latest, bills: latest.bills.map(b => b.id === billId ? prevBill : b) } });
+        }
+      );
     }
   },
 
@@ -601,10 +833,18 @@ export const useStore = create<StoreState>((set, get) => ({
     const validBill = parseRes.data as BillDefinition;
 
     const { householdId, state } = get();
+    const prevBill = state.bills.find(b => b.id === validBill.id);
     set({ state: { ...state, bills: state.bills.map(b => b.id === validBill.id ? validBill : b) } });
     if (get().isDemoMode) return;
     if (householdId) {
-      await safeDb(supabase.from('bills').update({ name: validBill.name, account_id: validBill.accountId, split_type: validBill.splitType, custom_split: validBill.customSplit, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_loan: validBill.isLoan, total_debt: validBill.totalDebt, fixed_fee: validBill.fixedFee, is_auto_transfer: validBill.isAutoTransfer || null, start_month: validBill.startMonth, end_month: validBill.endMonth }).eq('id', validBill.id).eq('household_id', householdId));
+      await safeDb(
+        supabase.from('bills').update({ name: validBill.name, account_id: validBill.accountId, split_type: validBill.splitType, custom_split: validBill.customSplit, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_loan: validBill.isLoan, total_debt: validBill.totalDebt, fixed_fee: validBill.fixedFee, is_auto_transfer: validBill.isAutoTransfer || null, start_month: validBill.startMonth, end_month: validBill.endMonth }).eq('id', validBill.id).eq('household_id', householdId),
+        () => {
+          if (!prevBill) return;
+          const latest = get().state;
+          set({ state: { ...latest, bills: latest.bills.map(b => b.id === validBill.id ? prevBill : b) } });
+        }
+      );
     }
   },
 
@@ -621,17 +861,33 @@ export const useStore = create<StoreState>((set, get) => ({
     set({ state: { ...state, accounts: [...state.accounts, validAcc] } });
     if (get().isDemoMode) return;
     if (householdId) {
-      await safeDb(supabase.from('accounts').insert({ id: validAcc.id, household_id: householdId, name: validAcc.name, type: validAcc.type, transfer_method: validAcc.transferMethod }));
+      await safeDb(
+        supabase.from('accounts').insert({ id: validAcc.id, household_id: householdId, name: validAcc.name, type: validAcc.type, transfer_method: validAcc.transferMethod }),
+        () => {
+          const latest = get().state;
+          set({ state: { ...latest, accounts: latest.accounts.filter(a => a.id !== validAcc.id) } });
+        }
+      );
     }
   },
 
   removeAccount: async (accountId) => {
     if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
     const { householdId, state } = get();
+    const prevAcc = state.accounts.find(a => a.id === accountId);
     set({ state: { ...state, accounts: state.accounts.filter(a => a.id !== accountId) } });
     if (get().isDemoMode) return;
     if (householdId) {
-      await safeDb(supabase.from('accounts').delete().eq('id', accountId).eq('household_id', householdId));
+      await safeDb(
+        supabase.from('accounts').delete().eq('id', accountId).eq('household_id', householdId),
+        () => {
+          if (!prevAcc) return;
+          const latest = get().state;
+          if (!latest.accounts.some(a => a.id === accountId)) {
+            set({ state: { ...latest, accounts: [...latest.accounts, prevAcc] } });
+          }
+        }
+      );
     }
   },
 
@@ -645,10 +901,18 @@ export const useStore = create<StoreState>((set, get) => ({
     const validAcc = parseRes.data as Account;
 
     const { householdId, state } = get();
+    const prevAcc = state.accounts.find(a => a.id === validAcc.id);
     set({ state: { ...state, accounts: state.accounts.map(a => a.id === validAcc.id ? validAcc : a) } });
     if (get().isDemoMode) return;
     if (householdId) {
-      await safeDb(supabase.from('accounts').update({ name: validAcc.name, type: validAcc.type, transfer_method: validAcc.transferMethod }).eq('id', validAcc.id).eq('household_id', householdId));
+      await safeDb(
+        supabase.from('accounts').update({ name: validAcc.name, type: validAcc.type, transfer_method: validAcc.transferMethod }).eq('id', validAcc.id).eq('household_id', householdId),
+        () => {
+          if (!prevAcc) return;
+          const latest = get().state;
+          set({ state: { ...latest, accounts: latest.accounts.map(a => a.id === validAcc.id ? prevAcc : a) } });
+        }
+      );
     }
   },
 
@@ -668,109 +932,236 @@ export const useStore = create<StoreState>((set, get) => ({
     const prevMonth = state.months[prevMonthId];
     if (!prevMonth) return;
 
-    const currentMonthData = state.months[monthId] || { monthId, billAmounts: {}, handledPayments: {} };
-    const handled = currentMonthData.handledPayments || {};
-    const lockedAccounts = new Set<string>();
-    Object.keys(handled).forEach(paymentId => {
-      if (handled[paymentId]) {
-        if (paymentId.startsWith('transfer_')) {
-          const parts = paymentId.split('_');
-          if (parts.length >= 3) {
-            lockedAccounts.add(parts[1]); lockedAccounts.add(parts[2]);
+    const currentMonthData = cloneMonthData(monthId, state.months[monthId]);
+    const lockedAccounts = getLockedAccountIds(currentMonthData.handledPayments, state.accounts);
+
+    const newAmounts: Record<string, number> = {};
+    const newAmort: Record<string, number> = {};
+    const newInterest: Record<string, number> = {};
+    const newFee: Record<string, number> = {};
+
+    state.bills.forEach(bill => {
+      if (bill.isArchived || lockedAccounts.has(bill.accountId)) return;
+      if (!isBillActiveInMonth(bill, monthId)) return;
+
+      const amt = resolveBillAmount(bill, prevMonthId, prevMonth);
+      const loan = bill.isLoan
+        ? normalizeLoanBreakdown(amt, prevMonth.billAmortization?.[bill.id], bill.fixedFee)
+        : { amount: amt, amortization: amt, fee: 0, interest: 0 };
+
+      newAmounts[bill.id] = loan.amount;
+      newAmort[bill.id] = loan.amortization;
+      newInterest[bill.id] = loan.interest;
+      newFee[bill.id] = loan.fee;
+    });
+
+    if (Object.keys(newAmounts).length === 0) return;
+
+    const prevMonthBeforeCopy = state.months[monthId];
+    set({
+      state: {
+        ...state,
+        months: {
+          ...state.months,
+          [monthId]: {
+            ...currentMonthData,
+            billAmounts: { ...currentMonthData.billAmounts, ...newAmounts },
+            billAmortization: { ...(currentMonthData.billAmortization || {}), ...newAmort },
+            billInterest: { ...(currentMonthData.billInterest || {}), ...newInterest },
+            billFee: { ...(currentMonthData.billFee || {}), ...newFee }
           }
-        } else if (paymentId.startsWith('swish_')) {
-          const [, fromId, toId] = paymentId.split('_');
-          lockedAccounts.add(fromId); lockedAccounts.add(toId);
         }
       }
     });
 
-    const newAmounts: Record<string, number> = {};
-    state.bills.forEach(bill => {
-       if (!bill.isArchived && !lockedAccounts.has(bill.accountId)) {
-         newAmounts[bill.id] = prevMonth.billAmounts[bill.id] !== undefined ? prevMonth.billAmounts[bill.id] : bill.defaultAmount;
-       }
-    });
-
-    set({ state: { ...state, months: { ...state.months, [monthId]: { ...currentMonthData, billAmounts: { ...currentMonthData.billAmounts, ...newAmounts } } } } });
-
     if (get().isDemoMode) return;
     if (householdId) {
-      const inserts = Object.entries(newAmounts).map(([billId, amt]) => ({ household_id: householdId, month_id: monthId, bill_id: billId, amount: amt }));
-      if (inserts.length > 0) {
-        await safeDb(supabase.from('month_bill_amounts').upsert(inserts, { onConflict: 'household_id,month_id,bill_id' }));
-      }
+      const inserts = Object.keys(newAmounts).map(billId => ({
+        household_id: householdId,
+        month_id: monthId,
+        bill_id: billId,
+        amount: newAmounts[billId],
+        amortization: newAmort[billId],
+        interest: newInterest[billId],
+        fee: newFee[billId]
+      }));
+      await safeDb(
+        supabase.from('month_bill_amounts').upsert(inserts, { onConflict: 'household_id,month_id,bill_id' }),
+        () => {
+          const latest = get().state;
+          const nextMonths = { ...latest.months };
+          if (prevMonthBeforeCopy) nextMonths[monthId] = prevMonthBeforeCopy;
+          else delete nextMonths[monthId];
+          set({ state: { ...latest, months: nextMonths } });
+        }
+      );
     }
   },
 
   togglePaymentStatus: async (monthId, paymentId) => {
-    const prevState = get().state;
-    const { householdId, state } = get();
-    const monthData = state.months[monthId] || { monthId, billAmounts: {}, handledPayments: {} };
+    const { householdId, userId, state } = get();
+    const monthData = cloneMonthData(monthId, state.months[monthId]);
     const handled = monthData.handledPayments || {};
-    const newStatus = !handled[paymentId];
-    
-    set({ state: { ...state, months: { ...state.months, [monthId]: { ...monthData, handledPayments: { ...handled, [paymentId]: newStatus } } } } });
+    const prevStatus = Boolean(handled[paymentId]);
+    const newStatus = !prevStatus;
+    const prevSnapshot = monthData.lockSnapshot;
+
+    const nextHandled = { ...handled, [paymentId]: newStatus };
+    const stillLocked = hasActiveSharedLock(nextHandled);
+    const nextSnapshot = stillLocked
+      ? (prevSnapshot || createSharedMonthSnapshot(state, monthId))
+      : undefined;
+
+    set({
+      state: {
+        ...state,
+        months: {
+          ...state.months,
+          [monthId]: {
+            ...monthData,
+            handledPayments: nextHandled,
+            lockSnapshot: nextSnapshot
+          }
+        }
+      }
+    });
     
     if (get().isDemoMode) return;
     if (householdId) {
-      await safeDb(
+      const { error } = await safeDb(
         supabase.from('month_handled_payments').upsert({ household_id: householdId, month_id: monthId, payment_id: paymentId, is_handled: newStatus }, { onConflict: 'household_id,month_id,payment_id' }),
-        () => set({ state: prevState })
+        () => {
+          const latest = get().state;
+          const latestMonth = latest.months[monthId];
+          if (!latestMonth) return;
+          set({
+            state: {
+              ...latest,
+              months: {
+                ...latest.months,
+                [monthId]: {
+                  ...latestMonth,
+                  handledPayments: { ...(latestMonth.handledPayments || {}), [paymentId]: prevStatus },
+                  lockSnapshot: prevSnapshot
+                }
+              }
+            }
+          });
+        }
       );
+      if (error) return;
+
+      // SE-107: Spara eller ta bort månadssnapshots vid låsning / fullständig upplåsning
+      if (stillLocked && !prevSnapshot && nextSnapshot) {
+        const { error: snapErr } = await supabase.from('month_lock_snapshots').upsert(
+          {
+            household_id: householdId,
+            month_id: monthId,
+            snapshot_version: nextSnapshot.version,
+            snapshot_data: nextSnapshot,
+            locked_by: userId
+          },
+          { onConflict: 'household_id,month_id' }
+        );
+        if (snapErr && !isOptionalTableMissingError(snapErr)) {
+          console.error('Failed to persist month_lock_snapshots:', snapErr);
+        }
+      } else if (!stillLocked && prevSnapshot) {
+        const { error: delErr } = await supabase
+          .from('month_lock_snapshots')
+          .delete()
+          .eq('household_id', householdId)
+          .eq('month_id', monthId);
+        if (delErr && !isOptionalTableMissingError(delErr)) {
+          console.error('Failed to clear month_lock_snapshots:', delErr);
+        }
+      }
     }
   },
 
   confirmAnomaly: async (monthId, billId) => {
     if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
     const { householdId, state } = get();
-    const monthData = state.months[monthId] || { monthId, billAmounts: {}, handledPayments: {} };
+    const monthData = cloneMonthData(monthId, state.months[monthId]);
+    const prevConfirmed = monthData.confirmedAnomalies?.[billId];
     set({ state: { ...state, months: { ...state.months, [monthId]: { ...monthData, confirmedAnomalies: { ...(monthData.confirmedAnomalies||{}), [billId]: true } } } } });
     if (get().isDemoMode) return;
     if (householdId) {
-      await safeDb(supabase.from('month_confirmed_anomalies').upsert({ household_id: householdId, month_id: monthId, bill_id: billId, is_confirmed: true }, { onConflict: 'household_id,month_id,bill_id' }));
+      await safeDb(
+        supabase.from('month_confirmed_anomalies').upsert({ household_id: householdId, month_id: monthId, bill_id: billId, is_confirmed: true }, { onConflict: 'household_id,month_id,bill_id' }),
+        () => {
+          const latest = get().state;
+          const latestMonth = latest.months[monthId];
+          if (!latestMonth) return;
+          const nextAnoms = { ...(latestMonth.confirmedAnomalies || {}) };
+          if (prevConfirmed !== undefined) nextAnoms[billId] = prevConfirmed;
+          else delete nextAnoms[billId];
+          set({ state: { ...latest, months: { ...latest.months, [monthId]: { ...latestMonth, confirmedAnomalies: nextAnoms } } } });
+        }
+      );
     }
   },
 
   unlockAccount: async (monthId, accountId) => {
     const { householdId, state } = get();
-    const unhandledPayments: string[] = [];
     const monthData = state.months[monthId];
     if (!monthData || !monthData.handledPayments) return;
-    
+
+    const unhandledPayments = getPaymentIdsToUnlock(monthData.handledPayments, accountId, state.accounts);
+    if (unhandledPayments.length === 0) return;
+
+    const prevHandled = { ...monthData.handledPayments };
+    const prevSnapshot = monthData.lockSnapshot;
     const newHandled = { ...monthData.handledPayments };
-    
-    Object.keys(newHandled).forEach(paymentId => {
-      if (newHandled[paymentId]) {
-        if (paymentId === 'top_total_lock') {
-          newHandled[paymentId] = false;
-          unhandledPayments.push(paymentId);
-        } else if (paymentId.startsWith('transfer_')) {
-          const parts = paymentId.split('_');
-          if (parts.length >= 3) {
-            const personId = parts[1];
-            const sharedId = parts[2];
-            if (accountId === sharedId || accountId === personId) {
-              newHandled[paymentId] = false;
-              unhandledPayments.push(paymentId);
-            }
-          }
-        } else if (paymentId.startsWith('swish_')) {
-          const [, fromId, toId] = paymentId.split('_');
-          if (accountId === fromId || accountId === toId) {
-            newHandled[paymentId] = false;
-            unhandledPayments.push(paymentId);
-          }
+    for (const paymentId of unhandledPayments) {
+      newHandled[paymentId] = false;
+    }
+
+    const stillLocked = hasActiveSharedLock(newHandled);
+    const nextSnapshot = stillLocked ? prevSnapshot : undefined;
+
+    set({
+      state: {
+        ...state,
+        months: {
+          ...state.months,
+          [monthId]: { ...monthData, handledPayments: newHandled, lockSnapshot: nextSnapshot }
         }
       }
     });
 
-    set({ state: { ...state, months: { ...state.months, [monthId]: { ...monthData, handledPayments: newHandled } } } });
-
     if (get().isDemoMode) return;
-    if (householdId && unhandledPayments.length > 0) {
+    if (householdId) {
       const updates = unhandledPayments.map(pid => ({ household_id: householdId, month_id: monthId, payment_id: pid, is_handled: false }));
-      await safeDb(supabase.from('month_handled_payments').upsert(updates, { onConflict: 'household_id,month_id,payment_id' }));
+      const { error } = await safeDb(
+        supabase.from('month_handled_payments').upsert(updates, { onConflict: 'household_id,month_id,payment_id' }),
+        () => {
+          const latest = get().state;
+          const latestMonth = latest.months[monthId];
+          if (!latestMonth) return;
+          set({
+            state: {
+              ...latest,
+              months: {
+                ...latest.months,
+                [monthId]: { ...latestMonth, handledPayments: prevHandled, lockSnapshot: prevSnapshot }
+              }
+            }
+          });
+        }
+      );
+      if (error) return;
+
+      if (!stillLocked && prevSnapshot) {
+        const { error: delErr } = await supabase
+          .from('month_lock_snapshots')
+          .delete()
+          .eq('household_id', householdId)
+          .eq('month_id', monthId);
+        if (delErr && !isOptionalTableMissingError(delErr)) {
+          console.error('Failed to clear month_lock_snapshots on unlock:', delErr);
+        }
+      }
     }
   },
 
@@ -778,6 +1169,7 @@ export const useStore = create<StoreState>((set, get) => ({
     if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
     if (!settingsUpdates) return;
     const { householdId, state } = get();
+    const prevSettings = state.settings;
     set({ state: { ...state, settings: { ...state.settings, ...settingsUpdates } } });
     if (get().isDemoMode) return;
     if (householdId) {
@@ -790,74 +1182,78 @@ export const useStore = create<StoreState>((set, get) => ({
       if (settingsUpdates.showTopTotal !== undefined) payload.show_top_total = settingsUpdates.showTopTotal;
       if (settingsUpdates.showPrivateTopTotal !== undefined) payload.show_private_top_total = settingsUpdates.showPrivateTopTotal;
       
-      try {
-        await safeDb(supabase.from('household_settings').upsert(payload, { onConflict: 'household_id' }));
-      } catch {
-        // Fallback if SQL migration not yet run
-        console.warn("Could not save new settings to DB. Run db_updates.sql.");
-      }
+      await safeDb(
+        supabase.from('household_settings').upsert(payload, { onConflict: 'household_id' }),
+        () => {
+          const latest = get().state;
+          set({ state: { ...latest, settings: prevSettings } });
+        }
+      );
     }
   },
 
-
-
   toggleSharePrivateEconomy: async (share: boolean) => {
-    const { userId, state } = get();
-    if (!userId) return;
+    const { userId, state, isDemoMode } = get();
+    const activeUserId = isDemoMode ? (userId || 'demo_user_1') : userId;
+    if (!activeUserId) return;
     
-    // Save previous state for rollback
-    const prevState = state;
-
-    // Update local state
+    const prevProfiles = state.householdProfiles;
     const profiles = state.householdProfiles || [];
-    const updatedProfiles = profiles.map(p => p.id === userId ? { ...p, share_private_economy: share } : p);
+    const updatedProfiles = profiles.map(p => p.id === activeUserId ? { ...p, share_private_economy: share } : p);
     set({ state: { ...state, householdProfiles: updatedProfiles } });
     
-    if (get().isDemoMode) return;
-    // Update DB
+    if (isDemoMode) return;
+    const rollback = () => {
+      const latest = get().state;
+      set({ state: { ...latest, householdProfiles: prevProfiles } });
+    };
     const { error } = await supabase.rpc('toggle_share_private_economy', { share_status: share });
     if (error) {
-      const fallback = await supabase.from('profiles').update({ share_private_economy: share }).eq('id', userId);
-      if (fallback.error) {
-        set({ state: prevState });
-        throw fallback.error;
-      }
+      await safeDb(
+        supabase.from('profiles').update({ share_private_economy: share }).eq('id', activeUserId),
+        rollback
+      );
     }
   },
 
   removeIncome: async (incomeId: string) => {
     if (!navigator.onLine) { toast.error('Du är offline.', { id: 'offline' }); return; }
-    const { householdId, userId, state } = get();
-    if (!householdId || !userId) return;
-    const prevState = state;
+    const { householdId, userId, state, isDemoMode } = get();
+    if (!isDemoMode && (!householdId || !userId)) return;
+    const removed = (state.incomes || []).find(i => i.id === incomeId);
     
-    // Update local state
     const newIncomes = (state.incomes || []).filter(i => i.id !== incomeId);
     set({ state: { ...state, incomes: newIncomes } });
     
-    if (get().isDemoMode) return;
+    if (isDemoMode) return;
     
-    // Update DB
     await safeDb(
-      supabase.from('user_incomes').delete().eq('id', incomeId).eq('household_id', householdId).eq('user_id', userId),
-      () => set({ state: prevState })
+      supabase.from('user_incomes').delete().eq('id', incomeId).eq('household_id', householdId!).eq('user_id', userId!),
+      () => {
+        if (!removed) return;
+        const latest = get().state;
+        set({ state: { ...latest, incomes: [...(latest.incomes || []), removed] } });
+      }
     );
   },
 
   updateProfileAccount: async (targetUserId: string, accountId: string | null) => {
     if (!navigator.onLine) { toast.error('Du är offline.', { id: 'offline' }); return; }
     const { state } = get();
+    const prevProfiles = state.householdProfiles;
 
-    // Local update
     const profiles = state.householdProfiles || [];
     const updatedProfiles = profiles.map(p => p.id === targetUserId ? { ...p, person_account_id: accountId || undefined } : p);
     set({ state: { ...state, householdProfiles: updatedProfiles } });
 
     if (get().isDemoMode) return;
 
-    // DB update
     await safeDb(
-      supabase.from('profiles').update({ person_account_id: accountId }).eq('id', targetUserId)
+      supabase.from('profiles').update({ person_account_id: accountId }).eq('id', targetUserId),
+      () => {
+        const latest = get().state;
+        set({ state: { ...latest, householdProfiles: prevProfiles } });
+      }
     );
   },
 
@@ -870,8 +1266,15 @@ export const useStore = create<StoreState>((set, get) => ({
     }
     const validatedAmount = parseRes.data;
 
-    const prevState = get().state;
-    const { householdId, userId, state } = get();
+    const { householdId, userId, state, isDemoMode } = get();
+    const activeUserId = isDemoMode ? (userId || 'demo_user_1') : userId;
+    const pMonths = state.privateMonths || {};
+    const mData = clonePrivateMonthData(monthId, pMonths[monthId]);
+
+    if (activeUserId && isPrivateMonthLockedForUser(mData, activeUserId)) {
+      toast.error('Din privata månad är låst. Lås upp månaden först.', { id: 'locked-private-month' });
+      return;
+    }
     
     const bill = state.privateBills?.find(b => b.id === billId);
     const loan = bill?.isLoan
@@ -881,19 +1284,58 @@ export const useStore = create<StoreState>((set, get) => ({
     const fee = loan.fee;
     const interest = loan.interest;
 
-    const pMonths = state.privateMonths || {};
-    const mData = pMonths[monthId] || { monthId, billAmounts: {} };
+    const hadPrevAmount = Object.prototype.hasOwnProperty.call(mData.billAmounts, billId);
+    const prevAmount = mData.billAmounts[billId];
+    const prevAmort = mData.billAmortization?.[billId];
+    const prevInterest = mData.billInterest?.[billId];
+    const prevFee = mData.billFee?.[billId];
+
     set({ state: { ...state, privateMonths: { ...pMonths, [monthId]: { ...mData, 
       billAmounts: { ...mData.billAmounts, [billId]: validatedAmount },
       billAmortization: { ...(mData.billAmortization||{}), [billId]: amort },
       billInterest: { ...(mData.billInterest||{}), [billId]: interest },
       billFee: { ...(mData.billFee||{}), [billId]: fee }
     } } } });
-    if (get().isDemoMode) return;
+    if (isDemoMode) return;
     if (householdId && userId) {
       await safeDb(
         supabase.from('private_month_amounts').upsert({ household_id: householdId, user_id: userId, month_id: monthId, bill_id: billId, amount: validatedAmount, amortization: amort, interest: interest, fee: fee }, { onConflict: 'household_id,user_id,month_id,bill_id' }),
-        () => set({ state: prevState })
+        () => {
+          const latest = get().state;
+          const latestMonth = latest.privateMonths?.[monthId];
+          if (!latestMonth) return;
+          if (latestMonth.billAmounts[billId] !== validatedAmount || latestMonth.billAmortization?.[billId] !== amort) {
+            return;
+          }
+          const nextBillAmounts = { ...latestMonth.billAmounts };
+          if (hadPrevAmount) nextBillAmounts[billId] = prevAmount;
+          else delete nextBillAmounts[billId];
+          const nextAmort = { ...(latestMonth.billAmortization || {}) };
+          if (prevAmort !== undefined) nextAmort[billId] = prevAmort;
+          else delete nextAmort[billId];
+          const nextInterest = { ...(latestMonth.billInterest || {}) };
+          if (prevInterest !== undefined) nextInterest[billId] = prevInterest;
+          else delete nextInterest[billId];
+          const nextFee = { ...(latestMonth.billFee || {}) };
+          if (prevFee !== undefined) nextFee[billId] = prevFee;
+          else delete nextFee[billId];
+
+          set({
+            state: {
+              ...latest,
+              privateMonths: {
+                ...(latest.privateMonths || {}),
+                [monthId]: {
+                  ...latestMonth,
+                  billAmounts: nextBillAmounts,
+                  billAmortization: nextAmort,
+                  billInterest: nextInterest,
+                  billFee: nextFee
+                }
+              }
+            }
+          });
+        }
       );
     }
   },
@@ -917,17 +1359,31 @@ export const useStore = create<StoreState>((set, get) => ({
     set({ state: { ...state, privateBills: [...(state.privateBills||[]), validBill] } });
     if (get().isDemoMode) return;
     if (householdId && userId) {
-      await safeDb(supabase.from('private_bills').insert({ id: validBill.id, household_id: householdId, user_id: userId, name: validBill.name, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_shared: validBill.isShared, is_loan: validBill.isLoan, total_debt: validBill.totalDebt, fixed_fee: validBill.fixedFee, start_month: validBill.startMonth, end_month: validBill.endMonth }));
+      await safeDb(
+        supabase.from('private_bills').insert({ id: validBill.id, household_id: householdId, user_id: userId, name: validBill.name, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_shared: validBill.isShared, is_loan: validBill.isLoan, total_debt: validBill.totalDebt, fixed_fee: validBill.fixedFee, start_month: validBill.startMonth, end_month: validBill.endMonth }),
+        () => {
+          const latest = get().state;
+          set({ state: { ...latest, privateBills: (latest.privateBills || []).filter(b => b.id !== validBill.id) } });
+        }
+      );
     }
   },
 
   removePrivateBill: async (billId) => {
     if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
     const { householdId, userId, state } = get();
+    const prevBill = (state.privateBills || []).find(b => b.id === billId);
     set({ state: { ...state, privateBills: (state.privateBills||[]).map(b => b.id === billId ? { ...b, isArchived: true } : b) } });
     if (get().isDemoMode) return;
     if (householdId && userId) {
-      await safeDb(supabase.from('private_bills').update({ is_archived: true }).eq('id', billId).eq('household_id', householdId).eq('user_id', userId));
+      await safeDb(
+        supabase.from('private_bills').update({ is_archived: true }).eq('id', billId).eq('household_id', householdId).eq('user_id', userId),
+        () => {
+          if (!prevBill) return;
+          const latest = get().state;
+          set({ state: { ...latest, privateBills: (latest.privateBills || []).map(b => b.id === billId ? prevBill : b) } });
+        }
+      );
     }
   },
 
@@ -941,16 +1397,26 @@ export const useStore = create<StoreState>((set, get) => ({
     const validBill = parseRes.data as PrivateBill;
 
     const { householdId, userId, state } = get();
+    const prevBill = (state.privateBills || []).find(b => b.id === validBill.id);
     set({ state: { ...state, privateBills: (state.privateBills||[]).map(b => b.id === validBill.id ? validBill : b) } });
     if (get().isDemoMode) return;
     if (householdId && userId) {
-      await safeDb(supabase.from('private_bills').update({ name: validBill.name, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_shared: validBill.isShared, is_loan: validBill.isLoan, total_debt: validBill.totalDebt, fixed_fee: validBill.fixedFee, start_month: validBill.startMonth, end_month: validBill.endMonth }).eq('id', validBill.id).eq('household_id', householdId).eq('user_id', userId));
+      await safeDb(
+        supabase.from('private_bills').update({ name: validBill.name, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_shared: validBill.isShared, is_loan: validBill.isLoan, total_debt: validBill.totalDebt, fixed_fee: validBill.fixedFee, start_month: validBill.startMonth, end_month: validBill.endMonth }).eq('id', validBill.id).eq('household_id', householdId).eq('user_id', userId),
+        () => {
+          if (!prevBill) return;
+          const latest = get().state;
+          set({ state: { ...latest, privateBills: (latest.privateBills || []).map(b => b.id === validBill.id ? prevBill : b) } });
+        }
+      );
     }
   },
 
   copyPrivateFromPreviousMonth: async (monthId) => {
     if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
-    const { householdId, userId, state } = get();
+    const { householdId, userId, state, isDemoMode } = get();
+    const activeUserId = isDemoMode ? (userId || 'demo_user_1') : userId;
+    if (!activeUserId) return;
     
     const [yStr, mStr] = monthId.split('-');
     let y = parseInt(yStr, 10);
@@ -964,24 +1430,70 @@ export const useStore = create<StoreState>((set, get) => ({
     const prevMonth = (state.privateMonths || {})[prevMonthId];
     if (!prevMonth) return;
 
-    const currentMonthData = (state.privateMonths && state.privateMonths[monthId]) || { monthId, billAmounts: {}, handledPayments: {} };
-    if (currentMonthData.isLocked) return;
+    const currentMonthData = clonePrivateMonthData(monthId, state.privateMonths?.[monthId]);
+    if (isPrivateMonthLockedForUser(currentMonthData, activeUserId)) return;
+
     const newAmounts: Record<string, number> = {};
+    const newAmort: Record<string, number> = {};
+    const newInterest: Record<string, number> = {};
+    const newFee: Record<string, number> = {};
 
     (state.privateBills || []).forEach(bill => {
-      if (!bill.isArchived) {
-        newAmounts[bill.id] = prevMonth.billAmounts[bill.id] !== undefined ? prevMonth.billAmounts[bill.id] : bill.defaultAmount;
+      if (bill.userId !== activeUserId || bill.isArchived) return;
+      if (!isBillActiveInMonth(bill, monthId)) return;
+
+      const amt = resolveBillAmount(bill, prevMonthId, prevMonth);
+      const loan = bill.isLoan
+        ? normalizeLoanBreakdown(amt, prevMonth.billAmortization?.[bill.id], bill.fixedFee)
+        : { amount: amt, amortization: amt, fee: 0, interest: 0 };
+
+      newAmounts[bill.id] = loan.amount;
+      newAmort[bill.id] = loan.amortization;
+      newInterest[bill.id] = loan.interest;
+      newFee[bill.id] = loan.fee;
+    });
+
+    if (Object.keys(newAmounts).length === 0) return;
+
+    const prevPrivateMonthBeforeCopy = state.privateMonths?.[monthId];
+    set({
+      state: {
+        ...state,
+        privateMonths: {
+          ...(state.privateMonths || {}),
+          [monthId]: {
+            ...currentMonthData,
+            billAmounts: { ...currentMonthData.billAmounts, ...newAmounts },
+            billAmortization: { ...(currentMonthData.billAmortization || {}), ...newAmort },
+            billInterest: { ...(currentMonthData.billInterest || {}), ...newInterest },
+            billFee: { ...(currentMonthData.billFee || {}), ...newFee }
+          }
+        }
       }
     });
 
-    set({ state: { ...state, privateMonths: { ...(state.privateMonths || {}), [monthId]: { ...currentMonthData, billAmounts: { ...currentMonthData.billAmounts, ...newAmounts } } } } });
-
-    if (get().isDemoMode) return;
+    if (isDemoMode) return;
     if (householdId && userId) {
-      const inserts = Object.entries(newAmounts).map(([billId, amt]) => ({ household_id: householdId, user_id: userId, month_id: monthId, bill_id: billId, amount: amt }));
-      if (inserts.length > 0) {
-        await safeDb(supabase.from('private_month_amounts').upsert(inserts, { onConflict: 'household_id,user_id,month_id,bill_id' }));
-      }
+      const inserts = Object.keys(newAmounts).map(billId => ({
+        household_id: householdId,
+        user_id: userId,
+        month_id: monthId,
+        bill_id: billId,
+        amount: newAmounts[billId],
+        amortization: newAmort[billId],
+        interest: newInterest[billId],
+        fee: newFee[billId]
+      }));
+      await safeDb(
+        supabase.from('private_month_amounts').upsert(inserts, { onConflict: 'household_id,user_id,month_id,bill_id' }),
+        () => {
+          const latest = get().state;
+          const nextPM = { ...(latest.privateMonths || {}) };
+          if (prevPrivateMonthBeforeCopy) nextPM[monthId] = prevPrivateMonthBeforeCopy;
+          else delete nextPM[monthId];
+          set({ state: { ...latest, privateMonths: nextPM } });
+        }
+      );
     }
   },
 
@@ -989,29 +1501,115 @@ export const useStore = create<StoreState>((set, get) => ({
     if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
     const { householdId, userId, state } = get();
     const pMonths = state.privateMonths || {};
-    const mData = pMonths[monthId] || { monthId, billAmounts: {} };
+    const mData = clonePrivateMonthData(monthId, pMonths[monthId]);
+    const prevConfirmed = mData.confirmedAnomalies?.[billId];
     set({ state: { ...state, privateMonths: { ...pMonths, [monthId]: { ...mData, confirmedAnomalies: { ...(mData.confirmedAnomalies||{}), [billId]: true } } } } });
     if (get().isDemoMode) return;
     if (householdId && userId) {
-      await safeDb(supabase.from('private_month_anomalies').upsert({ household_id: householdId, user_id: userId, month_id: monthId, bill_id: billId, is_confirmed: true }, { onConflict: 'household_id,user_id,month_id,bill_id' }));
+      await safeDb(
+        supabase.from('private_month_anomalies').upsert({ household_id: householdId, user_id: userId, month_id: monthId, bill_id: billId, is_confirmed: true }, { onConflict: 'household_id,user_id,month_id,bill_id' }),
+        () => {
+          const latest = get().state;
+          const latestPM = latest.privateMonths?.[monthId];
+          if (!latestPM) return;
+          const nextAnoms = { ...(latestPM.confirmedAnomalies || {}) };
+          if (prevConfirmed !== undefined) nextAnoms[billId] = prevConfirmed;
+          else delete nextAnoms[billId];
+          set({ state: { ...latest, privateMonths: { ...(latest.privateMonths || {}), [monthId]: { ...latestPM, confirmedAnomalies: nextAnoms } } } });
+        }
+      );
     }
   },
 
   togglePrivateLock: async (monthId) => {
     if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
-    const prevState = get().state;
-    const { householdId, userId, state } = get();
+    const { householdId, userId, state, isDemoMode } = get();
+    const activeUserId = isDemoMode ? (userId || 'demo_user_1') : userId;
+    if (!activeUserId) return;
+
     const pMonths = state.privateMonths || {};
-    const mData = pMonths[monthId] || { monthId, billAmounts: {} };
-    const newStatus = !mData.isLocked;
-    
-    set({ state: { ...state, privateMonths: { ...pMonths, [monthId]: { ...mData, isLocked: newStatus } } } });
-    if (get().isDemoMode) return;
+    const mData = clonePrivateMonthData(monthId, pMonths[monthId]);
+    const prevStatus = isPrivateMonthLockedForUser(mData, activeUserId);
+    const newStatus = !prevStatus;
+    const prevLockedByUser = mData.lockedByUser ? { ...mData.lockedByUser } : undefined;
+    const prevSnapshotsByUser = mData.lockSnapshotsByUser ? { ...mData.lockSnapshotsByUser } : undefined;
+    const prevIsLocked = mData.isLocked;
+
+    const nextLockedByUser = { ...(mData.lockedByUser || {}), [activeUserId]: newStatus };
+    const nextSnapshotsByUser = { ...(mData.lockSnapshotsByUser || {}) };
+    const createdSnapshot = newStatus ? createPrivateMonthSnapshot(state, monthId, activeUserId) : undefined;
+    if (newStatus && createdSnapshot) {
+      nextSnapshotsByUser[activeUserId] = createdSnapshot;
+    } else {
+      delete nextSnapshotsByUser[activeUserId];
+    }
+
+    set({
+      state: {
+        ...state,
+        privateMonths: {
+          ...pMonths,
+          [monthId]: {
+            ...mData,
+            isLocked: newStatus,
+            lockedByUser: nextLockedByUser,
+            lockSnapshotsByUser: nextSnapshotsByUser
+          }
+        }
+      }
+    });
+    if (isDemoMode) return;
     if (householdId && userId) {
-      await safeDb(
+      const { error } = await safeDb(
         supabase.from('private_month_locks').upsert({ household_id: householdId, user_id: userId, month_id: monthId, is_locked: newStatus }, { onConflict: 'household_id,user_id,month_id' }),
-        () => set({ state: prevState })
+        () => {
+          const latest = get().state;
+          const latestPM = latest.privateMonths?.[monthId];
+          if (!latestPM) return;
+          set({
+            state: {
+              ...latest,
+              privateMonths: {
+                ...(latest.privateMonths || {}),
+                [monthId]: {
+                  ...latestPM,
+                  isLocked: prevIsLocked,
+                  lockedByUser: prevLockedByUser,
+                  lockSnapshotsByUser: prevSnapshotsByUser
+                }
+              }
+            }
+          });
+        }
       );
+      if (error) return;
+
+      // SE-107: Spara eller rensa privat månadssnapshot vid låsning / upplåsning
+      if (newStatus && createdSnapshot) {
+        const { error: snapErr } = await supabase.from('private_month_lock_snapshots').upsert(
+          {
+            household_id: householdId,
+            user_id: userId,
+            month_id: monthId,
+            snapshot_version: createdSnapshot.version,
+            snapshot_data: createdSnapshot
+          },
+          { onConflict: 'household_id,user_id,month_id' }
+        );
+        if (snapErr && !isOptionalTableMissingError(snapErr)) {
+          console.error('Failed to persist private_month_lock_snapshots:', snapErr);
+        }
+      } else if (!newStatus) {
+        const { error: delErr } = await supabase
+          .from('private_month_lock_snapshots')
+          .delete()
+          .eq('household_id', householdId)
+          .eq('user_id', userId)
+          .eq('month_id', monthId);
+        if (delErr && !isOptionalTableMissingError(delErr)) {
+          console.error('Failed to clear private_month_lock_snapshots:', delErr);
+        }
+      }
     }
   },
 
@@ -1161,13 +1759,15 @@ export const useStore = create<StoreState>((set, get) => ({
 
   saveIncome: async (income: { id?: string, name: string, amount: number, type: 'fixed' | 'variable', payDate?: string, includeInProportionalSplit?: boolean }) => {
     if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
-    const { householdId, userId, state } = get();
-    if (!householdId || !userId) return;
+    const { householdId, userId, state, isDemoMode } = get();
+    const activeUserId = isDemoMode ? (userId || 'demo_user_1') : userId;
+    if (!isDemoMode && (!householdId || !activeUserId)) return;
+    if (!activeUserId) return;
 
     const incomeId = income.id || crypto.randomUUID();
     const newIncome: Income = {
       id: incomeId,
-      userId,
+      userId: activeUserId,
       name: income.name,
       amount: income.amount,
       type: income.type,
@@ -1175,9 +1775,9 @@ export const useStore = create<StoreState>((set, get) => ({
       includeInProportionalSplit: income.includeInProportionalSplit !== false
     };
 
-    // Local update
     const existing = state.incomes || [];
     const idx = existing.findIndex(i => i.id === incomeId);
+    const prevIncome = idx >= 0 ? existing[idx] : undefined;
     const newList = [...existing];
     if (idx >= 0) {
       newList[idx] = newIncome;
@@ -1186,20 +1786,28 @@ export const useStore = create<StoreState>((set, get) => ({
     }
     set({ state: { ...state, incomes: newList } });
 
-    if (get().isDemoMode) return;
+    if (isDemoMode) return;
 
-    // DB update
     await safeDb(
       supabase.from('user_incomes').upsert({
         id: incomeId,
         household_id: householdId,
-        user_id: userId,
+        user_id: activeUserId,
         name: income.name,
         amount: income.amount,
         type: income.type,
         pay_date: income.payDate || null,
         include_in_proportional_split: income.includeInProportionalSplit !== false
-      }, { onConflict: 'id' })
+      }, { onConflict: 'id' }),
+      () => {
+        const latest = get().state;
+        const curr = latest.incomes || [];
+        if (prevIncome) {
+          set({ state: { ...latest, incomes: curr.map(i => i.id === incomeId ? prevIncome : i) } });
+        } else {
+          set({ state: { ...latest, incomes: curr.filter(i => i.id !== incomeId) } });
+        }
+      }
     );
   },
 
@@ -1207,4 +1815,5 @@ export const useStore = create<StoreState>((set, get) => ({
 }));
 
 export { calculateMonth, calculatePersonMonthlySummary } from './engine/calculator';
+export { resolveSharedMonthCalculation, resolvePersonSummaryWithSnapshot } from './engine/snapshots';
 
