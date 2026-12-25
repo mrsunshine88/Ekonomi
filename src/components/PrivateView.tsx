@@ -8,7 +8,11 @@ import {
   isBillMissingInMonth,
   normalizeLoanBreakdown
 } from '../engine/rules';
-import { isPrivateMonthLockedForUser, resolvePrivateBillAmountWithSnapshot } from '../engine/snapshots';
+import {
+  isLegacyLockedPrivateMonth,
+  isPrivateMonthLockedForUser,
+  resolvePrivateBillAmountWithSnapshot
+} from '../engine/snapshots';
 
 interface Props {
   currentMonth: string;
@@ -49,6 +53,7 @@ export default function PrivateView({ currentMonth }: Props) {
     .sort((a, b) => a.name.localeCompare(b.name, 'sv'));
   
   const isLocked = isViewingOther || isPrivateMonthLockedForUser(monthData, activeUserId);
+  const showLegacyPrivateLockNotice = isLegacyLockedPrivateMonth(monthData, activeUserId, isDemoMode);
 
   const totalPrivateCost = myBills.reduce((acc, bill) => {
     return acc + resolvePrivateBillAmountWithSnapshot(bill, currentMonth, monthData, activeUserId);
@@ -80,6 +85,36 @@ export default function PrivateView({ currentMonth }: Props) {
           </select>
         )}
       </div>
+
+      {showLegacyPrivateLockNotice && (
+        <div
+          role="status"
+          data-testid="legacy-private-lock-notice"
+          style={{
+            background: 'rgba(59, 130, 246, 0.10)',
+            border: '1px solid rgba(59, 130, 246, 0.25)',
+            color: 'var(--text-secondary)',
+            padding: '0.8rem 1rem',
+            borderRadius: '10px',
+            marginBottom: '1.5rem',
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: '0.75rem',
+            fontSize: '0.85rem',
+            lineHeight: 1.45,
+          }}
+        >
+          <span aria-hidden="true" style={{ fontSize: '1.1rem', lineHeight: 1.2 }}>ℹ️</span>
+          <div>
+            <div style={{ color: 'var(--text-primary)', fontWeight: 600, marginBottom: '0.2rem' }}>
+              Äldre låst månad (före snapshot-stöd)
+            </div>
+            <div>
+              Denna privata månad låstes innan automatiska månadssnapshots infördes. Summorna använder den uppdaterade beräkningsmotorn utan att ändra några sparade belopp.{!isViewingOther && ' Låser du upp och låser igen sparas en fast ögonblicksbild.'}
+            </div>
+          </div>
+        </div>
+      )}
 
       {state.settings?.showPrivateTopTotal && myBills.length > 0 && (
         <div style={{ 

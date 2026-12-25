@@ -27,6 +27,23 @@ export function hasActiveSharedLock(handledPayments: Record<string, boolean> | u
   return Object.values(handledPayments).some(v => v === true);
 }
 
+export function isLegacyLockedSharedMonth(
+  monthData: Pick<MonthData, 'handledPayments' | 'lockSnapshot'> | undefined,
+  isDemoMode = false
+): boolean {
+  if (isDemoMode || !monthData) return false;
+  return hasActiveSharedLock(monthData.handledPayments) && !monthData.lockSnapshot;
+}
+
+export function isLegacyLockedPrivateMonth(
+  monthData: Pick<PrivateMonthData, 'isLocked' | 'lockedByUser' | 'lockSnapshotsByUser'> | undefined,
+  userId: string,
+  isDemoMode = false
+): boolean {
+  if (isDemoMode || !monthData) return false;
+  return isPrivateMonthLockedForUser(monthData, userId) && !monthData.lockSnapshotsByUser?.[userId];
+}
+
 export function createSharedMonthSnapshot(
   state: AppState,
   monthId: string,

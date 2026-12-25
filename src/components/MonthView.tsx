@@ -8,7 +8,7 @@ import {
   resolvePersonIncomes
 } from '../engine/rules';
 import { getLockedAccountIds, TOP_TOTAL_LOCK } from '../engine/paymentIds';
-import { resolveSharedBillAmountWithSnapshot } from '../engine/snapshots';
+import { isLegacyLockedSharedMonth, resolveSharedBillAmountWithSnapshot } from '../engine/snapshots';
 import OnboardingWizard from './OnboardingWizard';
 import PaywallModal from './PaywallModal';
 import { useState } from 'react';
@@ -21,6 +21,7 @@ interface Props {
 export default function MonthView({ currentMonth, readOnly }: Props) {
   const [showPaywall, setShowPaywall] = useState(false);
   const state = useStore(s => s.state);
+  const isDemoMode = useStore(s => s.isDemoMode);
   const updateBillAmount = useStore(s => s.updateBillAmount);
   const confirmAnomalyStore = useStore(s => s.confirmAnomaly);
   const togglePaymentStatus = useStore(s => s.togglePaymentStatus);
@@ -46,6 +47,7 @@ export default function MonthView({ currentMonth, readOnly }: Props) {
   };
 
   const monthData = state.months[currentMonth] || { monthId: currentMonth, billAmounts: {}, handledPayments: {} };
+  const showLegacyLockNotice = isLegacyLockedSharedMonth(monthData, isDemoMode);
   
   // Calculate locked accounts (SE-023: central paymentId parser)
   const handled = monthData.handledPayments || {};
@@ -287,6 +289,36 @@ export default function MonthView({ currentMonth, readOnly }: Props) {
       )}
 
 
+
+      {showLegacyLockNotice && (
+        <div
+          role="status"
+          data-testid="legacy-lock-notice"
+          style={{
+            background: 'rgba(59, 130, 246, 0.10)',
+            border: '1px solid rgba(59, 130, 246, 0.25)',
+            color: 'var(--text-secondary)',
+            padding: '0.8rem 1rem',
+            borderRadius: '10px',
+            marginBottom: '1.5rem',
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: '0.75rem',
+            fontSize: '0.85rem',
+            lineHeight: 1.45,
+          }}
+        >
+          <span aria-hidden="true" style={{ fontSize: '1.1rem', lineHeight: 1.2 }}>ℹ️</span>
+          <div>
+            <div style={{ color: 'var(--text-primary)', fontWeight: 600, marginBottom: '0.2rem' }}>
+              Äldre låst månad (före snapshot-stöd)
+            </div>
+            <div>
+              Denna månad låstes innan automatiska månadssnapshots infördes. Beräkningen använder nu den uppdaterade beräkningsmotorn, så vissa summor kan skilja sig från vad som tidigare visades. Inga av dina sparade belopp har ändrats. Låser du upp och låser igen sparas en fast ögonblicksbild.
+            </div>
+          </div>
+        </div>
+      )}
 
       {state.bills.length === 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', alignItems: 'center', width: '100%' }}>

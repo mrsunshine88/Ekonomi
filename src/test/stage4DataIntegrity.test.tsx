@@ -657,4 +657,79 @@ describe('Stage 4 Data Integrity, Locks, Rollbacks & Migration (SE-021, SE-023�
     });
     expect(sheet4Expense).toBe(5499); // 5000 frozen shared + 499 frozen private
   });
+
+  it('SE-107 (Alternativ B): renders subtle informational notice ONLY on legacy locked months without snapshots, without mutating DB or fabricating snapshots', async () => {
+    const base = createBaseFixture({
+      householdProfiles: [
+        { id: 'user_anna', email: 'anna@example.test', role: 'owner', share_private_economy: true, person_account_id: 'acc_anna' },
+        { id: 'user_erik', email: 'erik@example.test', role: 'member', share_private_economy: true, person_account_id: 'acc_erik' }
+      ],
+      bills: [
+        { id: 'b_hyra', name: 'Hyra', accountId: 'acc_shared', defaultAmount: 10000, splitType: 'equal', interval: 'all', isArchived: false }
+      ],
+      privateBills: [
+        { id: 'pb_gym', userId: 'user_anna', name: 'Gym', defaultAmount: 499, interval: 'all', isArchived: false },
+        { id: 'pb_erik', userId: 'user_erik', name: 'Mobil', defaultAmount: 299, interval: 'all', isArchived: false }
+      ],
+      months: {
+        '2026-01': { monthId: '2026-01', billAmounts: { b_hyra: 10000 }, handledPayments: { top_total_lock: true } }, // legacy locked (no snapshot)
+        '2026-02': { monthId: '2026-02', billAmounts: { b_hyra: 10000 }, handledPayments: {} } // unlocked
+      },
+      privateMonths: {
+        '2026-01': { monthId: '2026-01', billAmounts: { pb_gym: 499, pb_erik: 299 }, lockedByUser: { user_anna: true, user_erik: false } },
+        '2026-02': { monthId: '2026-02', billAmounts: { pb_gym: 499 }, lockedByUser: { user_anna: false } }
+      }
+    });
+
+    useStore.setState({ state: base, householdId: 'hh_test', userId: 'user_anna', isDemoMode: false });
+
+    // 1. Legacy locked shared month (2026-01, no lockSnapshot) -> notice IS shown, 0 DB writes, 0 fabricated snapshots
+    const mvLegacy = render(<MonthView currentMonth="2026-01" />);
+    const sharedNotice = screen.getByTestId('legacy-lock-notice');
+    expect(sharedNotice).toBeInTheDocument();
+    expect(sharedNotice).toHaveTextContent(/före snapshot-stöd/i);
+    expect(sharedNotice).toHaveTextContent(/uppdaterade beräkningsmotorn/i);
+    expect(upsertCalls).toHaveLength(0);
+    expect(useStore.getState().state.months['2026-01'].lockSnapshot).toBeUndefined();
+    mvLegacy.unmount();
+
+    // 2. Unlocked shared month (2026-02) -> notice MUST NOT be shown
+    const mvUnlocked = render(<MonthView currentMonth="2026-02" />);
+    expect(screen.queryByTestId('legacy-lock-notice')).not.toBeInTheDocument();
+    mvUnlocked.unmount();
+
+    // 3. Demo mode on legacy locked month -> notice MUST NOT be shown
+    useStore.setState({ isDemoMode: true });
+    const mvDemo = render(<MonthView currentMonth="2026-01" />);
+    expect(screen.queryByTestId('legacy-lock-notice')).not.toBeInTheDocument();
+    mvDemo.unmount();
+    useStore.setState({ isDemoMode: false });
+
+    // 4. Locking unlocked 2026-02 creates immutable snapshot -> notice MUST NOT be shown on newly locked month
+    await useStore.getState().togglePaymentStatus('2026-02', 'top_total_lock');
+    expect(useStore.getState().state.months['2026-02'].lockSnapshot).toBeDefined();
+    const mvWithSnap = render(<MonthView currentMonth="2026-02" />);
+    expect(screen.queryByTestId('legacy-lock-notice')).not.toBeInTheDocument();
+    mvWithSnap.unmount();
+
+    // 5. PrivateView: legacy locked private month for Anna (2026-01) -> notice IS shown
+    const pvLegacy = render(<PrivateView currentMonth="2026-01" />);
+    const privNotice = screen.getByTestId('legacy-private-lock-notice');
+    expect(privNotice).toBeInTheDocument();
+    expect(privNotice).toHaveTextContent(/före snapshot-stöd/i);
+    expect(useStore.getState().state.privateMonths!['2026-01'].lockSnapshotsByUser?.user_anna).toBeUndefined();
+
+    // Switching PrivateView to Erik's UNLOCKED 2026-01 (read-only partner view) -> notice MUST NOT be shown
+    const selectEl = screen.getByRole('combobox');
+    fireEvent.change(selectEl, { target: { value: 'user_erik' } });
+    expect(screen.queryByTestId('legacy-private-lock-notice')).not.toBeInTheDocument();
+    pvLegacy.unmount();
+
+    // 6. Newly locked private month 2026-02 (creates snapshot) -> notice MUST NOT be shown
+    await useStore.getState().togglePrivateLock('2026-02');
+    expect(useStore.getState().state.privateMonths!['2026-02'].lockSnapshotsByUser?.user_anna).toBeDefined();
+    const pvWithSnap = render(<PrivateView currentMonth="2026-02" />);
+    expect(screen.queryByTestId('legacy-private-lock-notice')).not.toBeInTheDocument();
+    pvWithSnap.unmount();
+  });
 });

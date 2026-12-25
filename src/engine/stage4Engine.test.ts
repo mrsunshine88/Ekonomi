@@ -13,6 +13,8 @@ import {
   createPrivateMonthSnapshot,
   createSharedMonthSnapshot,
   hasActiveSharedLock,
+  isLegacyLockedPrivateMonth,
+  isLegacyLockedSharedMonth,
   isPrivateMonthLockedForUser,
   resolvePersonSummaryWithSnapshot,
   resolvePrivateBillAmountWithSnapshot,
@@ -383,5 +385,44 @@ describe('Stage 4 snapshots.ts — immutable lock snapshots & lifecycle (SE-107,
       lockedByUser: { user_anna: false }
     };
     expect(resolvePrivateBillAmountWithSnapshot(pGym, '2026-01', unlockedPrivateWithStaleSnap, 'user_anna')).toBe(999);
+  });
+
+  it('SE-107 (Alternativ B): isLegacyLockedSharedMonth & isLegacyLockedPrivateMonth return true ONLY for non-demo locked months without snapshots', () => {
+    const state = createBaseFixture();
+    const sharedSnap = createSharedMonthSnapshot(state, '2026-01');
+    const privSnap = createPrivateMonthSnapshot(state, '2026-01', 'user_anna');
+
+    // Shared month cases
+    expect(isLegacyLockedSharedMonth(undefined)).toBe(false);
+    expect(isLegacyLockedSharedMonth({ handledPayments: {} })).toBe(false);
+    expect(isLegacyLockedSharedMonth({ handledPayments: { top_total_lock: false } })).toBe(false);
+    expect(isLegacyLockedSharedMonth({ handledPayments: { top_total_lock: true } })).toBe(true);
+    expect(isLegacyLockedSharedMonth({ handledPayments: { top_total_lock: true }, lockSnapshot: undefined })).toBe(true);
+    expect(isLegacyLockedSharedMonth({ handledPayments: { top_total_lock: true }, lockSnapshot: sharedSnap })).toBe(false);
+    expect(isLegacyLockedSharedMonth({ handledPayments: { top_total_lock: true } }, true)).toBe(false); // demo mode suppressed
+    expect(isLegacyLockedSharedMonth({ handledPayments: { top_total_lock: true } }, false)).toBe(true);
+
+    // Private month cases
+    expect(isLegacyLockedPrivateMonth(undefined, 'user_anna')).toBe(false);
+    expect(isLegacyLockedPrivateMonth({ isLocked: false }, 'user_anna')).toBe(false);
+    expect(isLegacyLockedPrivateMonth({ isLocked: true }, 'user_anna')).toBe(true);
+    expect(isLegacyLockedPrivateMonth({ lockedByUser: { user_anna: true, user_erik: false } }, 'user_anna')).toBe(true);
+    expect(isLegacyLockedPrivateMonth({ lockedByUser: { user_anna: true, user_erik: false } }, 'user_erik')).toBe(false);
+    expect(
+      isLegacyLockedPrivateMonth(
+        { lockedByUser: { user_anna: true }, lockSnapshotsByUser: { user_anna: privSnap } },
+        'user_anna'
+      )
+    ).toBe(false);
+    // Partner's snapshot does NOT suppress notice for user_erik if user_erik is locked without own snapshot
+    expect(
+      isLegacyLockedPrivateMonth(
+        { lockedByUser: { user_anna: true, user_erik: true }, lockSnapshotsByUser: { user_anna: privSnap } },
+        'user_erik'
+      )
+    ).toBe(true);
+    // Demo mode suppressed
+    expect(isLegacyLockedPrivateMonth({ lockedByUser: { user_anna: true } }, 'user_anna', true)).toBe(false);
+    expect(isLegacyLockedPrivateMonth({ lockedByUser: { user_anna: true } }, 'user_anna', false)).toBe(true);
   });
 });
