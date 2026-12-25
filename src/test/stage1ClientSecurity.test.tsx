@@ -206,12 +206,17 @@ describe('Etapp 1 – Klient- & Integritetssäkerhet (SE-088, SE-038, SE-073, SE
       expect(await screen.findByText(SECRET_MSG)).toBeTruthy();
 
       // Byt nu användare till User B (som saknar aktiv session) utan sidomladdning
+      mockChannel.mockClear();
       mockAuthState.user = USER_B;
       rerender(React.createElement(ChatBubble));
 
       await waitFor(() => {
         expect(screen.queryByText(SECRET_MSG)).toBeNull();
       });
+
+      // Verifiera att ChatBubble ALDRIG återprenumererar på User A:s gamla sessionId under kontobytet
+      const channelNamesAfterSwitch = mockChannel.mock.calls.map((c) => String(c[0]));
+      expect(channelNamesAfterSwitch.some((name) => name.includes('sess-user-a'))).toBe(false);
 
       // Även om User B öppnar chattbubblan får 0 meddelanden från User A synas
       const bubbleBtnB = screen.queryByRole('button', { name: '💬' });
@@ -220,6 +225,94 @@ describe('Etapp 1 – Klient- & Integritetssäkerhet (SE-088, SE-038, SE-073, SE
       }
       expect(screen.queryByText(SECRET_MSG)).toBeNull();
       expect(mockRemoveChannel).toHaveBeenCalled();
+    });
+
+    it('läcker inte köplats eller återprenumererar på väntande User A-session vid kontobyte eller utloggning (SE-073)', async () => {
+      const USER_A = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', email: 'a@example.test' };
+      const USER_B = { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', email: 'b@example.test' };
+
+      let resolveQueueCount!: (val: { count: number; error: null }) => void;
+      const queueCountPromise = new Promise<{ count: number; error: null }>((res) => {
+        resolveQueueCount = res;
+      });
+
+      localStorage.setItem('visitor_session_id', 'visitor-shared-device');
+      mockAuthState.user = USER_A;
+
+      mockFrom.mockImplementation((table: string) => {
+        if (table === 'global_settings') {
+          const b: Record<string, unknown> = {
+            select: () => b,
+            eq: () => b,
+            single: async () => ({ data: { value: 'true' }, error: null }),
+          };
+          return b;
+        }
+        if (table === 'chat_sessions') {
+          let filteredUserId: string | null = null;
+          let isHeadCount = false;
+          const b: Record<string, unknown> = {
+            select: (_cols: string, opts?: { head?: boolean }) => {
+              if (opts?.head) isHeadCount = true;
+              return b;
+            },
+            in: () => b,
+            order: () => b,
+            limit: () => b,
+            lt: () => (isHeadCount ? queueCountPromise : b),
+            eq: (col: string, val: string) => {
+              if (col === 'user_id') filteredUserId = val;
+              return b;
+            },
+            single: async () => ({ data: { created_at: '2026-01-01T10:00:00Z' }, error: null }),
+            maybeSingle: async () => {
+              if (filteredUserId === USER_A.id) {
+                return { data: { id: 'sess-waiting-a', status: 'waiting' }, error: null };
+              }
+              return { data: null, error: null };
+            },
+          };
+          return b;
+        }
+        if (table === 'chat_messages') {
+          const b: Record<string, unknown> = {
+            select: () => b,
+            eq: () => b,
+            order: async () => ({ data: [], error: null }),
+          };
+          return b;
+        }
+        return { select: () => ({ eq: () => ({ single: async () => ({ data: null, error: null }) }) }) };
+      });
+
+      const { default: ChatBubble } = await import('../components/ChatBubble');
+      const { rerender } = render(React.createElement(ChatBubble));
+
+      await waitFor(() => {
+        expect(mockChannel.mock.calls.some((c) => String(c[0]).includes('sess-waiting-a'))).toBe(true);
+      });
+
+      // Byt användare A -> B (medan fetchQueue fortfarande är pågående)
+      mockChannel.mockClear();
+      mockAuthState.user = USER_B;
+      rerender(React.createElement(ChatBubble));
+
+      // Verifiera att ingen ny kanal skapas för sess-waiting-a vid byte till User B
+      expect(mockChannel.mock.calls.some((c) => String(c[0]).includes('sess-waiting-a'))).toBe(false);
+
+      // Lös upp pågående kö-query från User A och verifiera att User B inte får User A:s köplats
+      resolveQueueCount({ count: 4, error: null });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const bubbleBtnB = await screen.findByRole('button', { name: '💬' });
+      fireEvent.click(bubbleBtnB);
+      expect(screen.queryByText(/din köplats är/i)).toBeNull();
+
+      // Testa även utloggning (USER_B -> null med visitor_session_id i localStorage)
+      mockChannel.mockClear();
+      mockAuthState.user = null;
+      rerender(React.createElement(ChatBubble));
+      expect(mockChannel.mock.calls.some((c) => String(c[0]).includes('sess-waiting-a'))).toBe(false);
     });
 
     it('kastar bort ett sent asynkront databassvar från User A efter kontobyte till User B (race condition)', async () => {
