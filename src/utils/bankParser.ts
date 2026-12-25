@@ -1,6 +1,6 @@
 import type { HouseholdImportRule } from '../types';
-
 import { normalizeLearningString } from './normalization';
+
 export interface ParsedBankRow {
   originalIndex: number;
   date: string;
@@ -9,28 +9,25 @@ export interface ParsedBankRow {
   amount: number;
   isIncoming: boolean;
   confidenceScore: number;
-  
-  // New UI mapping
+
   matchLevel: 'confirmed' | 'new_discovery' | 'needs_review' | 'no_match' | 'already_imported';
   matchedVia: string;
   aliasMatched?: string;
   historicalMin?: number;
   historicalMax?: number;
   isAmountNormal?: boolean;
-  
-  // Bill targets
+
   suggestedAccountId: string | null;
   selectedAccountId: string | null;
   isSuggestedBill: boolean;
   selectedAsBill: boolean;
-  
-  // Income targets
+
   suggestedUserId: string | null;
   selectedUserId: string | null;
   isSuggestedIncome: boolean;
   selectedAsIncome: boolean;
 
-  isRecognized: boolean; // True if it matches any rule
+  isRecognized: boolean;
 }
 
 export interface BankParseResult {
@@ -46,151 +43,219 @@ export interface BankParseResult {
   };
 }
 
+export function parseBankAmount(rawAmount: string | number | boolean | null | undefined): number {
+  if (typeof rawAmount === 'number') {
+    return Number.isFinite(rawAmount) ? Math.round(rawAmount * 100) / 100 : NaN;
+  }
+  if (typeof rawAmount !== 'string') {
+    return NaN;
+  }
 
+  const isNegative = /[-−–]/.test(rawAmount);
+  const cleaned = rawAmount.replace(/[^0-9.,]/g, '');
 
-// Helper: Normalize strings for better matching
+  const hasComma = cleaned.includes(',');
+  const hasDot = cleaned.includes('.');
+  let numericStr: string;
+
+  if (hasComma && hasDot) {
+    numericStr = /,\d+$/.test(cleaned)
+      ? cleaned.replace(/\./g, '').replace(',', '.')
+      : cleaned.replace(/,/g, '');
+  } else if (hasComma) {
+    const parts = cleaned.split(',');
+    numericStr = parts.length > 2 ? parts.join('') : cleaned.replace(',', '.');
+  } else {
+    const parts = cleaned.split('.');
+    numericStr = parts.length > 2 ? parts.join('') : cleaned;
+  }
+
+  const rounded = Math.round(parseFloat(numericStr) * 100) / 100;
+  return isNegative ? -rounded : rounded;
+}
+
+export function parseBankDate(rawDate: string | number | boolean | null | undefined): string {
+  if (rawDate === null || rawDate === undefined || typeof rawDate === 'boolean') {
+    return '';
+  }
+
+  const trimmedDate = typeof rawDate === 'string' ? rawDate.trim() : String(rawDate);
+  const serial = typeof rawDate === 'number'
+    ? rawDate
+    : (/^\d{5}(\.\d+)?$/.test(trimmedDate) ? Number(trimmedDate) : NaN);
+
+  if (serial >= 60 && serial <= 100000) {
+    const utcMs = Date.UTC(1899, 11, 30) + Math.floor(serial) * 86400000;
+    const d = new Date(utcMs);
+    const y = d.getUTCFullYear();
+    const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(d.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+
+  return trimmedDate;
+}
+
 export function normalizeBankString(str: string): string {
-  if (!str) return '';
   const normalized = normalizeLearningString(str);
-  // Om normaliseringen returnerar null (t.ex. under 3 tecken) faller vi tillbaka på en rensad version av originalet för intern parsning
   if (!normalized) {
-      return str.toUpperCase().trim().replace(/\s+/g, ' ');
+    return str.toUpperCase().trim().replace(/\s+/g, ' ');
   }
   return normalized;
 }
 
-const SYSTEM_CATEGORIES: Record<string, string[]> = {
-  SUBSCRIPTIONS: ["NETFLIX", "HBO MAX", "DISNEY", "VIAPLAY", "STORYTEL", "BOOKBEAT", "SPOTIFY"],
-  INSURANCE: ["FOLKSAM", "IF", "LÄNSFÖRSÄKRINGAR", "HEDVIG"],
-  LOANS: ["CSN", "SBAB", "SANTANDER"],
-  UTILITIES: ["FORTUM", "EON", "VATTENFALL", "SKELLEFTEÅ KRAFT", "MÄLARENERGI", "GÖTEBORG ENERGI", "ÖRESUNDSKRAFT"],
-  UNIONS: ["UNIONEN", "KOMMUNAL", "IF METALL", "AKAVIA", "VISION", "ST"],
-  TRANSPORT: ["TRANSPORTSTYRELSEN", "EASYPARK", "PARKSTER", "CARPAY", "VOLVO FINANS"],
-  FINANCE: ["KLARNA", "RESURS", "SVEA BANK", "IKANO", "COLLECTOR", "ANYFIN"],
-  TELECOM: ["TELIA", "TELE2", "TRE", "HALLON", "VIMLA", "BAHNHOF"],
-  SERVICES: ["GOOGLE ONE", "AMAZON", "AUDIBLE"]
-};
-
-const SYSTEM_ALIASES: Record<string, string> = {
-  "NETFLIX.COM": "NETFLIX",
-  "NETFLIX*": "NETFLIX",
-  "HBOMAX": "HBO MAX",
-  "GOOGLE": "GOOGLE ONE",
-  "GOOGLEONE": "GOOGLE ONE",
-  "LF FINANS": "LÄNSFÖRSÄKRINGAR",
-  "LF HYPOTEK": "LÄNSFÖRSÄKRINGAR"
-};
-
-const SYSTEM_BILLS_ALL = Object.values(SYSTEM_CATEGORIES).flat();
-
 export function parseBankData(
-  jsonData: (string | number | boolean | null)[][], 
+  jsonData: (string | number | boolean | null)[][],
   rules: HouseholdImportRule[],
-  householdAccounts: { id: string, name: string }[],
-  householdProfiles: { id: string, display_name?: string, email?: string }[] = [],
-  knownBills: { accountId: string, defaultAmount: number, name: string }[] = [],
-  knownIncomes: { userId: string, amount: number, name: string, payDate?: string }[] = []
+  householdAccounts: { id: string; name: string }[],
+  householdProfiles: { id: string; display_name?: string; email?: string }[] = [],
+  knownBills: { accountId: string; defaultAmount: number; name: string }[] = [],
+  knownIncomes: { userId: string; amount: number; name: string; payDate?: string }[] = []
 ): BankParseResult {
-  // 1. Detect Columns
-  let dateIdx = -1;
-  let descIdx = -1;
-  let amountIdx = -1;
-  let headerRowIdx = -1;
+  const SYSTEM_BILLS_ALL = [
+    'NETFLIX', 'HBO MAX', 'DISNEY', 'VIAPLAY', 'STORYTEL', 'BOOKBEAT', 'SPOTIFY',
+    'FOLKSAM', 'IF', 'LÄNSFÖRSÄKRINGAR', 'HEDVIG',
+    'CSN', 'SBAB', 'SANTANDER',
+    'FORTUM', 'EON', 'VATTENFALL', 'SKELLEFTEÅ KRAFT', 'MÄLARENERGI', 'GÖTEBORG ENERGI', 'ÖRESUNDSKRAFT',
+    'UNIONEN', 'KOMMUNAL', 'IF METALL', 'AKAVIA', 'VISION', 'ST',
+    'TRANSPORTSTYRELSEN', 'EASYPARK', 'PARKSTER', 'CARPAY', 'VOLVO FINANS',
+    'KLARNA', 'RESURS', 'SVEA BANK', 'IKANO', 'COLLECTOR', 'ANYFIN',
+    'TELIA', 'TELE2', 'TRE', 'HALLON', 'VIMLA', 'BAHNHOF',
+    'GOOGLE ONE', 'AMAZON', 'AUDIBLE'
+  ];
 
-  for (let i = 0; i < Math.min(20, jsonData.length); i++) {
-    const row = jsonData[i];
+  const SYSTEM_ALIASES: Record<string, string> = {
+    'HBOMAX': 'HBO MAX',
+    'GOOGLEONE': 'GOOGLE ONE',
+    'GOOGLE': 'GOOGLE ONE',
+    'LF FINANS': 'LÄNSFÖRSÄKRINGAR',
+    'LF HYPOTEK': 'LÄNSFÖRSÄKRINGAR'
+  };
+
+  const MATCH_LEVEL_ORDER: Record<ParsedBankRow['matchLevel'], number> = {
+    confirmed: 0,
+    new_discovery: 1,
+    needs_review: 2,
+    no_match: 3,
+    already_imported: 4
+  };
+
+  // 1. Detect Columns (reset per candidate row to avoid metadata leakage - SE-064)
+  let dateIdx = 0;
+  let descIdx = 1;
+  let amountIdx = 2;
+  let headerRowIdx = 0;
+
+  for (const [i, row] of jsonData.slice(0, 20).entries()) {
     if (!row) continue;
-    
-    for (let j = 0; j < row.length; j++) {
-      const cell = String(row[j] || '').toLowerCase();
-      if (cell.includes('datum')) dateIdx = j;
-      if (cell.includes('beskrivning') || cell.includes('text') || cell.includes('mottagare') || cell.includes('transaktion')) descIdx = j;
-      if (cell.includes('belopp') || cell.includes('summa') || cell.includes('kredit') || cell.includes('insättning') || cell.includes('uttag') || cell.includes('amount')) amountIdx = j;
+
+    let rowDateIdx = -1;
+    let rowDescIdx = -1;
+    let rowAmountIdx = -1;
+
+    for (const [j, cellVal] of row.entries()) {
+      const cell = String(cellVal).toLowerCase();
+      if (cell.includes('datum')) rowDateIdx = j;
+      if (cell.includes('beskrivning') || cell.includes('text') || cell.includes('mottagare') || cell.includes('transaktion')) rowDescIdx = j;
+      if (cell.includes('belopp') || cell.includes('summa') || cell.includes('kredit') || cell.includes('insättning') || cell.includes('uttag') || cell.includes('amount')) rowAmountIdx = j;
     }
-    
-    if (dateIdx !== -1 && descIdx !== -1 && amountIdx !== -1) {
+
+    if (rowDateIdx !== -1 && rowDescIdx !== -1 && rowAmountIdx !== -1) {
+      dateIdx = rowDateIdx;
+      descIdx = rowDescIdx;
+      amountIdx = rowAmountIdx;
       headerRowIdx = i;
       break;
     }
   }
 
-  if (headerRowIdx === -1) {
-    dateIdx = 0; descIdx = 1; amountIdx = 2; headerRowIdx = 0;
+  // Track already-known counts so legitimate identical transactions in the same file are not over-marked (EM-24)
+  const remainingKnownIncomeCounts = new Map<string, number>();
+  for (const inc of knownIncomes) {
+    const key = `${inc.name.trim()}|${inc.payDate || ''}|${inc.amount}`;
+    remainingKnownIncomeCounts.set(key, (remainingKnownIncomeCounts.get(key) || 0) + 1);
   }
 
   const parsedRows: ParsedBankRow[] = [];
   let unknownCount = 0;
   let recognizedSuggestedCount = 0;
 
-  for (let i = headerRowIdx + 1; i < jsonData.length; i++) {
-    const row = jsonData[i];
-    if (!row || row.length === 0) continue;
+  for (const [offset, row] of jsonData.slice(headerRowIdx + 1).entries()) {
+    const i = headerRowIdx + 1 + offset;
+    if (!row) continue;
 
     const rawDate = row[dateIdx];
     const rawDesc = row[descIdx];
     const rawAmount = row[amountIdx];
 
-    if (!rawDesc || (!rawAmount && rawAmount !== 0)) continue;
-    
-    // Clean amount & determine direction
-    let rawAmountNum = 0;
-    if (typeof rawAmount === 'number') {
-      rawAmountNum = rawAmount;
-    } else if (typeof rawAmount === 'string') {
-      const sign = rawAmount.includes('-') ? -1 : 1;
-      const parsed = parseFloat(rawAmount.replace(/[^0-9,]+/g, '').replace(',', '.'));
-      if (!isNaN(parsed)) rawAmountNum = parsed * sign;
+    if (!rawDesc) continue;
+
+    const rawAmountNum = parseBankAmount(rawAmount);
+    let isIncoming: boolean;
+    if (rawAmountNum > 0) {
+      isIncoming = true;
+    } else if (rawAmountNum < 0) {
+      isIncoming = false;
+    } else {
+      continue;
     }
 
-    if (rawAmountNum === 0 || isNaN(rawAmountNum)) continue;
-    
-    const isIncoming = rawAmountNum > 0;
     const amount = Math.abs(rawAmountNum);
-    const normalized = normalizeBankString(String(rawDesc));
     const trimmedDesc = String(rawDesc).trim();
-    const dateStr = String(rawDate).trim();
-    
+    const hasAutogiro = trimmedDesc.toUpperCase().includes('AUTOGIRO');
+    const normalized = normalizeBankString(trimmedDesc);
+    const dateStr = parseBankDate(rawDate);
+
     // Check if already imported
-    const alreadyBill = !isIncoming && knownBills.some(b => b.name === trimmedDesc);
-    const alreadyIncome = isIncoming && knownIncomes.some(i => i.name === trimmedDesc && i.payDate === dateStr && i.amount === amount);
+    let alreadyBill = false;
+    let alreadyIncome = false;
+    if (!isIncoming) {
+      alreadyBill = knownBills.some(b => b.name === trimmedDesc);
+    } else {
+      const incKey = `${trimmedDesc}|${dateStr}|${amount}`;
+      const existingCount = remainingKnownIncomeCounts.get(incKey) || 0;
+      if (existingCount > 0) {
+        alreadyIncome = true;
+        remainingKnownIncomeCounts.set(incKey, existingCount - 1);
+      }
+    }
     const isAlreadyImported = alreadyBill || alreadyIncome;
-    
+
     let matchLevel: ParsedBankRow['matchLevel'] = isAlreadyImported ? 'already_imported' : 'no_match';
     let matchedVia = isAlreadyImported ? 'Finns redan i appen' : 'Ingen regel hittades';
     let aliasMatched: string | undefined;
     let isRecognized = isAlreadyImported;
-    let suggestedAccount = null;
-    let suggestedUser = null;
+    let suggestedAccount: string | null = null;
+    let suggestedUser: string | null = null;
     let isSuggestedBill = false;
     let isSuggestedIncome = false;
     let highestConfidence = 0;
 
-    // Check Alias
+    // Check normalized aliases
     let searchString = normalized;
     const tokens = normalized.split(' ');
     for (const [alias, realName] of Object.entries(SYSTEM_ALIASES)) {
-      if (tokens.includes(alias) || searchString.includes(alias)) {
-         searchString = realName;
-         aliasMatched = `${alias} → ${realName}`;
-         break;
+      if (searchString.includes(alias)) {
+        searchString = realName;
+        aliasMatched = `${alias} → ${realName}`;
+        break;
       }
     }
 
-    // 1. Hushållets minne
+    // 1. Household memory (unidirectional match with min length 3 - SE-047)
     let matchedRule: HouseholdImportRule | null = null;
     if (!isAlreadyImported) {
       for (const rule of rules) {
-        if (searchString.includes(rule.search_string) || rule.search_string.includes(searchString)) {
-          if ((rule.is_bill && isIncoming) || (!rule.is_bill && !isIncoming)) {
-              continue; // Direction mismatch
-          }
-          
-          // Find best match if multiple
-          const confidence = rule.usage_count; // Simplified heuristic
-          if (confidence >= highestConfidence) {
-              highestConfidence = confidence;
-              matchedRule = rule;
-          }
+        const ruleKey = rule.search_string.trim().toUpperCase();
+        if (ruleKey.length < 3) continue;
+        if (!searchString.includes(ruleKey)) continue;
+        if ((rule.is_bill && isIncoming) || (!rule.is_bill && !isIncoming)) {
+          continue;
+        }
+
+        if (rule.usage_count > highestConfidence) {
+          highestConfidence = rule.usage_count;
+          matchedRule = rule;
         }
       }
     }
@@ -199,151 +264,138 @@ export function parseBankData(
       matchLevel = 'confirmed';
       matchedVia = `Tidigare import (${matchedRule.usage_count} gånger)`;
       isRecognized = true;
-      if (matchedRule.is_bill && matchedRule.rule_target_type === 'ACCOUNT') {
+      const targetType = matchedRule.rule_target_type as string;
+      if (matchedRule.is_bill && (targetType === 'ACCOUNT' || targetType === 'SYSTEM')) {
         isSuggestedBill = true;
-        suggestedAccount = matchedRule.target_id;
-      } else if (!matchedRule.is_bill && matchedRule.rule_target_type === 'USER') {
+        suggestedAccount = targetType === 'ACCOUNT' ? matchedRule.target_id : null;
+      } else if (!matchedRule.is_bill && (targetType === 'USER' || targetType === 'SYSTEM')) {
         isSuggestedIncome = true;
-        suggestedUser = matchedRule.target_id;
+        suggestedUser = targetType === 'USER' ? matchedRule.target_id : null;
       }
-    } else {
-      // 2. SYSTEM_BILLS
-      if (!isAlreadyImported) {
-        if (!isIncoming) {
-          const sysMatch = SYSTEM_BILLS_ALL.find(sb => searchString === sb || tokens.includes(sb));
-          if (sysMatch) {
-            matchLevel = 'new_discovery';
-            matchedVia = `SYSTEM-regel ${sysMatch}`;
-            isSuggestedBill = true;
-            isRecognized = true;
-          }
+    } else if (!isAlreadyImported) {
+      // 2. SYSTEM_BILLS (prefer exact match before token match so "IF METALL" does not match "IF")
+      if (!isIncoming) {
+        const sysMatch = SYSTEM_BILLS_ALL.find(sb => searchString === sb) || SYSTEM_BILLS_ALL.find(sb => tokens.includes(sb));
+        if (sysMatch) {
+          matchLevel = 'new_discovery';
+          matchedVia = `SYSTEM-regel ${sysMatch}`;
+          isSuggestedBill = true;
+          isRecognized = true;
         }
+      }
 
-        // 3. Textmönster
-        if (matchLevel === 'no_match') {
-          if (isIncoming) {
-            if (searchString.includes('LÖN') || searchString.includes('SALARY') || searchString.includes('LON') || searchString.includes('UTBETALNING') || searchString.includes('BARNBDR')) {
-              isSuggestedIncome = true;
+      // 3. Text patterns
+      if (matchLevel === 'no_match') {
+        if (isIncoming) {
+          if (searchString.includes('LÖN') || searchString.includes('SALARY') || searchString.includes('LON') || searchString.includes('UTBETALNING') || searchString.includes('BARNBDR')) {
+            isSuggestedIncome = true;
+            matchLevel = 'needs_review';
+            matchedVia = 'Textanalys (Lön/Utbetalning/Bidrag)';
+          }
+        } else {
+          for (const acc of householdAccounts) {
+            const accNameUpper = acc.name.trim().toUpperCase();
+            if (accNameUpper.length > 0 && searchString.includes(accNameUpper)) {
+              suggestedAccount = acc.id;
+              isSuggestedBill = true;
               matchLevel = 'needs_review';
-              matchedVia = 'Textanalys (Lön/Utbetalning/Bidrag)';
+              matchedVia = `Textanalys (Kontonamn: ${acc.name})`;
+              break;
             }
-          } else {
-            for (const acc of householdAccounts) {
-              if (searchString.includes(acc.name.toUpperCase())) {
-                suggestedAccount = acc.id;
-                isSuggestedBill = true;
-                matchLevel = 'needs_review';
-                matchedVia = `Textanalys (Kontonamn: ${acc.name})`;
-                break;
-              }
-            }
-            if (searchString.includes('AUTOGIRO')) {
-               isSuggestedBill = true;
-               matchLevel = 'needs_review';
-               matchedVia = 'Textanalys (Autogiro)';
-            }
+          }
+          if (hasAutogiro) {
+            isSuggestedBill = true;
+            matchLevel = 'needs_review';
+            matchedVia = 'Textanalys (Autogiro)';
           }
         }
       }
     }
 
-    // Default target logic if none found (fallback selection)
-    if (!isIncoming && !suggestedAccount && isSuggestedBill) {
-      const sharedAcc = householdAccounts.find(() => true);
-      suggestedAccount = sharedAcc ? sharedAcc.id : null;
+    // Default target fallback
+    if (!isIncoming && !suggestedAccount && isSuggestedBill && householdAccounts.length > 0) {
+      suggestedAccount = householdAccounts[0].id;
     }
-    if (isIncoming && !suggestedUser && isSuggestedIncome) {
-      const firstUser = householdProfiles.find(() => true);
-      suggestedUser = firstUser ? firstUser.id : null;
+    if (isIncoming && !suggestedUser && isSuggestedIncome && householdProfiles.length > 0) {
+      suggestedUser = householdProfiles[0].id;
     }
 
-    if (!isRecognized && matchLevel === 'no_match') {
+    if (!isRecognized) {
       unknownCount++;
-    }
-
-    if (isRecognized && (isSuggestedBill || isSuggestedIncome)) {
+    } else if (isSuggestedBill || isSuggestedIncome) {
       recognizedSuggestedCount++;
     }
 
-    // Amount validation
+    // Per-bill / per-income anomaly bounds (SE-064)
     let historicalMin: number | undefined;
     let historicalMax: number | undefined;
     let isAmountNormal = true;
 
-    if (matchLevel === 'confirmed') {
-      if (isSuggestedBill && suggestedAccount) {
-        // Find expected amount
-        const matchingBills = knownBills.filter(b => b.accountId === suggestedAccount);
-        if (matchingBills.length > 0) {
-           const avg = matchingBills.reduce((sum, b) => sum + b.defaultAmount, 0) / matchingBills.length;
-           if (avg > 0) {
-              historicalMin = Math.round(avg * 0.85);
-              historicalMax = Math.round(avg * 1.15);
-              if (amount < historicalMin || amount > historicalMax) {
-                 isAmountNormal = false;
-              }
-           }
+    if (matchedRule) {
+      const ruleKey = matchedRule.search_string.trim().toUpperCase();
+      if (isSuggestedBill) {
+        const matchingBills = knownBills.filter(b => normalizeBankString(b.name).includes(ruleKey));
+        const avg = matchingBills.reduce((sum, b) => sum + b.defaultAmount, 0) / matchingBills.length;
+        if (avg > 0) {
+          historicalMin = Math.round(avg * 0.85);
+          historicalMax = Math.round(avg * 1.15);
+          if (amount < historicalMin || amount > historicalMax) {
+            isAmountNormal = false;
+          }
         }
-      } else if (isSuggestedIncome && suggestedUser) {
-        const matchingIncomes = knownIncomes.filter(i => i.userId === suggestedUser);
-        if (matchingIncomes.length > 0) {
-           const avg = matchingIncomes.reduce((sum, i) => sum + i.amount, 0) / matchingIncomes.length;
-           if (avg > 0) {
-              historicalMin = Math.round(avg * 0.85);
-              historicalMax = Math.round(avg * 1.15);
-              if (amount < historicalMin || amount > historicalMax) {
-                 isAmountNormal = false;
-              }
-           }
+      } else {
+        const userIncomes = knownIncomes.filter(inc => inc.userId === suggestedUser);
+        const nameMatched = userIncomes.filter(inc => normalizeBankString(inc.name).includes(ruleKey));
+        const baseline = nameMatched.length > 0 ? nameMatched : userIncomes;
+        const avg = baseline.reduce((sum, inc) => sum + inc.amount, 0) / baseline.length;
+        if (avg > 0) {
+          historicalMin = Math.round(avg * 0.85);
+          historicalMax = Math.round(avg * 1.15);
+          if (amount < historicalMin || amount > historicalMax) {
+            isAmountNormal = false;
+          }
         }
       }
     }
 
     parsedRows.push({
       originalIndex: i,
-      date: String(rawDate).trim(),
-      rawDescription: String(rawDesc).trim(),
+      date: dateStr,
+      rawDescription: trimmedDesc,
       normalizedDescription: searchString,
       amount,
       isIncoming,
       confidenceScore: highestConfidence,
-      
+
       matchLevel,
       matchedVia,
       aliasMatched,
       historicalMin,
       historicalMax,
       isAmountNormal,
-      
+
       suggestedAccountId: suggestedAccount,
       selectedAccountId: suggestedAccount,
       isSuggestedBill: isSuggestedBill || alreadyBill,
       selectedAsBill: isSuggestedBill && (matchLevel === 'confirmed' || matchLevel === 'new_discovery'),
-      
+
       suggestedUserId: suggestedUser,
       selectedUserId: suggestedUser,
       isSuggestedIncome: isSuggestedIncome || alreadyIncome,
-      selectedAsIncome: isSuggestedIncome && (matchLevel === 'confirmed' || matchLevel === 'new_discovery'),
-      
+      selectedAsIncome: isSuggestedIncome && matchLevel === 'confirmed',
+
       isRecognized
     });
   }
 
-  // Sort and split
   const suggestedIncomes = parsedRows
     .filter(r => r.isSuggestedIncome)
-    .sort((a, b) => {
-       const order = { 'confirmed': 0, 'new_discovery': 1, 'needs_review': 2, 'no_match': 3, 'already_imported': 4 };
-       return order[a.matchLevel] - order[b.matchLevel];
-    });
+    .sort((a, b) => MATCH_LEVEL_ORDER[a.matchLevel] - MATCH_LEVEL_ORDER[b.matchLevel]);
 
   const suggestedBills = parsedRows
     .filter(r => r.isSuggestedBill)
-    .sort((a, b) => {
-       const order = { 'confirmed': 0, 'new_discovery': 1, 'needs_review': 2, 'no_match': 3, 'already_imported': 4 };
-       return order[a.matchLevel] - order[b.matchLevel];
-    });
-    
+    .sort((a, b) => MATCH_LEVEL_ORDER[a.matchLevel] - MATCH_LEVEL_ORDER[b.matchLevel]);
+
   const otherTransactions = parsedRows
     .filter(r => !r.isSuggestedBill && !r.isSuggestedIncome)
     .sort((a, b) => b.amount - a.amount);

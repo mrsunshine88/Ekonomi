@@ -55,11 +55,18 @@ export default function SetupWizard() {
   const { user, refreshHousehold } = useAuth();
   
   const [step, setStep] = useState(0);
-  const [paywallActive, setPaywallActive] = useState(true);
+  const [paywallActive, setPaywallActive] = useState<boolean | null>(null);
+  const [createdHouseholdId, setCreatedHouseholdId] = useState<string | null>(null);
   
   useEffect(() => {
+    let active = true;
     supabase.from('global_settings').select('value').eq('key', 'paywall_active').maybeSingle()
-      .then(({ data }: { data: { value: string } | null }) => setPaywallActive(data?.value === 'true'));
+      .then(({ data }: { data: { value: string } | null }) => {
+        if (active) setPaywallActive(data?.value === 'true');
+      }, () => {
+        if (active) setPaywallActive(false);
+      });
+    return () => { active = false; };
   }, []);
   
   const [state, setState] = useState<WizardState>({
@@ -119,21 +126,36 @@ export default function SetupWizard() {
     setStep(1);
   };
 
+  const resolvePaywallActive = async (): Promise<boolean> => {
+    if (paywallActive !== null) return paywallActive;
+    const { data } = await supabase.from('global_settings').select('value').eq('key', 'paywall_active').maybeSingle();
+    const resolved = data?.value === 'true';
+    setPaywallActive(resolved);
+    return resolved;
+  };
+
   const handleSkipToPaywall = async () => {
     if (!user) return;
     setLoadingMsg('Förbereder...');
     setStep(10);
+    let redirecting = false;
     try {
-      const { data, error } = await supabase.rpc('create_initial_household_setup', {
-        p_household_name: 'Mitt hushåll',
-        p_members: [{ name: 'Konto', is_child: false }],
-        p_bills: [],
-        p_incomes: []
-      });
-      if (error) throw error;
-      sessionStorage.removeItem('setupWizardState');
+      const isPaywallOn = await resolvePaywallActive();
+      let hhId = createdHouseholdId;
+      if (!hhId) {
+        const { data, error } = await supabase.rpc('create_initial_household_setup', {
+          p_household_name: 'Mitt hushåll',
+          p_members: [{ name: 'Konto', is_child: false }],
+          p_bills: [],
+          p_incomes: []
+        });
+        if (error) throw error;
+        hhId = data.household_id;
+        setCreatedHouseholdId(hhId);
+        sessionStorage.removeItem('setupWizardState');
+      }
       
-      if (paywallActive) {
+      if (isPaywallOn) {
         setLoadingMsg('Startar betalning...');
         const { data: { session } } = await supabase.auth.getSession();
         if (!session?.access_token) {
@@ -148,7 +170,7 @@ export default function SetupWizard() {
             Authorization: `Bearer ${session.access_token}`,
           },
           body: JSON.stringify({
-            householdId: data.household_id,
+            householdId: hhId,
             customerEmail: session.user?.email,
             funnelSessionId,
           })
@@ -156,21 +178,24 @@ export default function SetupWizard() {
         const checkoutData = await res.json();
         if (!res.ok || checkoutData.error) throw new Error(checkoutData.error || 'Kunde inte starta betalning.');
         if (!isValidStripeRedirectUrl(checkoutData.url)) throw new Error('Ogiltig betalningslänk från servern.');
+        redirecting = true;
         window.location.href = checkoutData.url;
       } else {
         await refreshHousehold();
       }
-    } catch (e: any) {
+    } catch (e: unknown) {
       console.error(e);
-      alert('Kunde inte hoppa över: ' + e.message);
+      alert('Kunde inte hoppa över: ' + (e instanceof Error ? e.message : String(e)));
       setStep(2);
+    } finally {
+      if (!redirecting) setLoadingMsg('');
     }
   };
 
   const commitSetup = async (proceedToPaywall: boolean) => {
     if (!user) return;
-    const hasValidMembers = state.members.filter(m => m.name.trim()).length > 0;
-    if (!state.householdName.trim() || !hasValidMembers) {
+    const validMembers = state.members.filter(m => m.name.trim());
+    if (!state.householdName.trim() || validMembers.length === 0) {
       alert("Hushållsnamn och minst en medlem krävs.");
       setStep(1);
       return;
@@ -179,45 +204,59 @@ export default function SetupWizard() {
     setLoadingMsg('Sparar din budget...');
     const originalStep = step;
     setStep(10);
+    let redirecting = false;
     
     try {
-      const membersToCreate = state.members.filter(m => m.name.trim()).map(m => ({
+      const membersToCreate = validMembers.map(m => ({
         name: m.name.trim(),
         is_child: m.isChild
       }));
-      
-      const { data, error } = await supabase.rpc('create_initial_household_setup', {
-        p_household_name: state.householdName.trim(),
-        p_members: membersToCreate,
-        p_bills: state.bills.filter(b => b.amount > 0 && b.name.trim()).map(b => ({ 
-          name: b.name.trim(), 
-          amount: b.amount, 
-          account: b.account, 
-          interval: b.interval,
-          normalized_name: normalizeLearningString(b.name.trim()),
-          transaction_direction: 'OUT',
-          source: 'ONBOARDING'
-        })),
-        p_incomes: state.incomes.filter(i => i.amount > 0 && i.name.trim()).map(i => ({ 
-          name: i.name.trim(), 
-          amount: i.amount, 
-          account: i.account,
-          type: i.type || 'fixed',
-          pay_date: i.pay_date || null,
-          normalized_name: normalizeLearningString(i.name.trim()),
-          transaction_direction: 'IN',
-          source: 'ONBOARDING'
-        }))
-      });
-      
-      if (error) throw error;
-      sessionStorage.removeItem('setupWizardState');
-      // Funnel: onboarding slutförd
-      trackFunnelEvent('onboarding_complete', {
-        bills_count: state.bills.filter((b: any) => b.amount > 0).length,
-        incomes_count: state.incomes.filter((i: any) => i.amount > 0).length,
-        members_count: state.members.filter((m: any) => m.name.trim()).length
-      });
+      const validAccountNames = new Set(membersToCreate.map(m => m.name));
+      const fallbackAccountName = membersToCreate[0].name;
+
+      let hhId = createdHouseholdId;
+      if (!hhId) {
+        const { data, error } = await supabase.rpc('create_initial_household_setup', {
+          p_household_name: state.householdName.trim(),
+          p_members: membersToCreate,
+          p_bills: state.bills.filter(b => b.amount > 0 && b.name.trim()).map(b => {
+            const trimmedAcc = (b.account || '').trim();
+            return { 
+              name: b.name.trim(), 
+              amount: b.amount, 
+              account: validAccountNames.has(trimmedAcc) ? trimmedAcc : fallbackAccountName, 
+              interval: b.interval,
+              normalized_name: normalizeLearningString(b.name.trim()),
+              transaction_direction: 'OUT',
+              source: 'ONBOARDING'
+            };
+          }),
+          p_incomes: state.incomes.filter(i => i.amount > 0 && i.name.trim()).map(i => {
+            const trimmedAcc = (i.account || '').trim();
+            return { 
+              name: i.name.trim(), 
+              amount: i.amount, 
+              account: validAccountNames.has(trimmedAcc) ? trimmedAcc : fallbackAccountName,
+              type: i.type || 'fixed',
+              pay_date: i.pay_date || null,
+              normalized_name: normalizeLearningString(i.name.trim()),
+              transaction_direction: 'IN',
+              source: 'ONBOARDING'
+            };
+          })
+        });
+        
+        if (error) throw error;
+        hhId = data.household_id;
+        setCreatedHouseholdId(hhId);
+        sessionStorage.removeItem('setupWizardState');
+        // Funnel: onboarding slutförd
+        trackFunnelEvent('onboarding_complete', {
+          bills_count: state.bills.filter(b => b.amount > 0).length,
+          incomes_count: state.incomes.filter(i => i.amount > 0).length,
+          members_count: membersToCreate.length
+        });
+      }
       
       if (proceedToPaywall) {
         setLoadingMsg('Startar betalning...');
@@ -234,7 +273,7 @@ export default function SetupWizard() {
             Authorization: `Bearer ${session.access_token}`,
           },
           body: JSON.stringify({
-            householdId: data.household_id,
+            householdId: hhId,
             customerEmail: session.user?.email,
             funnelSessionId,
           })
@@ -242,14 +281,17 @@ export default function SetupWizard() {
         const checkoutData = await res.json();
         if (!res.ok || checkoutData.error) throw new Error(checkoutData.error || 'Kunde inte starta betalning.');
         if (!isValidStripeRedirectUrl(checkoutData.url)) throw new Error('Ogiltig betalningslänk från servern.');
+        redirecting = true;
         window.location.href = checkoutData.url;
       } else {
         await refreshHousehold();
       }
-    } catch (e: any) {
+    } catch (e: unknown) {
       console.error(e);
-      alert('Ett fel uppstod: ' + e.message);
+      alert('Ett fel uppstod: ' + (e instanceof Error ? e.message : String(e)));
       setStep(originalStep);
+    } finally {
+      if (!redirecting) setLoadingMsg('');
     }
   };
 
@@ -358,13 +400,14 @@ export default function SetupWizard() {
   const handleBankConfirm = (selectedRows: ParsedBankRow[]) => {
     const newBills: WizardState['bills'] = [];
     const newIncomes: WizardState['incomes'] = [];
+    const validMembers = state.members.filter(m => m.name.trim());
+    const fallbackName = validMembers[0]?.name.trim() || 'Konto';
     
-    // Simple resolution back to account names since BankImportModal gives us target IDs or uses the mock IDs
+    // SE-050: Read selectedAccountId for bills and selectedUserId for incomes, with trimmed account names
     selectedRows.forEach(row => {
-      const targetAcc = state.members.find(m => m.id === row.selectedUserId);
-      const accName = targetAcc ? targetAcc.name : state.members[0]?.name || 'Gemensamt';
-      
       if (row.isIncoming) {
+        const targetAcc = validMembers.find(m => m.id === row.selectedUserId);
+        const accName = targetAcc ? targetAcc.name.trim() : fallbackName;
         const descUpper = row.rawDescription.toUpperCase();
         const isSalary = descUpper.includes('LÖN') || descUpper.includes('SALARY') || descUpper.includes('UTBETALNING') || descUpper.includes('FÖRSÄKRINGSKASSAN');
         newIncomes.push({ 
@@ -373,9 +416,11 @@ export default function SetupWizard() {
           amount: row.amount, 
           account: accName,
           type: isSalary ? 'variable' : 'fixed',
-          pay_date: isSalary ? row.date : undefined
+          pay_date: isSalary && /^\d{4}-\d{2}-\d{2}$/.test(row.date) ? row.date : undefined
         });
       } else {
+        const targetAcc = validMembers.find(m => m.id === row.selectedAccountId) || validMembers.find(m => m.id === row.selectedUserId);
+        const accName = targetAcc ? targetAcc.name.trim() : fallbackName;
         newBills.push({ id: crypto.randomUUID(), name: row.rawDescription.trim(), amount: row.amount, account: accName, interval: 'all' });
       }
     });
@@ -386,22 +431,26 @@ export default function SetupWizard() {
   };
 
   const handleJoin = async () => {
-    if (!inviteCode) return;
+    const code = inviteCode.trim();
+    if (!code) return;
     setLoadingMsg('Går med i hushåll...');
     setJoinError('');
     try {
-      if (!user) throw new Error("Inte inloggad.");
-      const { data: hhData, error: hhErr } = await supabase.from('households').select('id').eq('id', inviteCode).single();
-      if (hhErr || !hhData) throw new Error("Kunde inte hitta ett hushåll med den koden.");
-      
-      const { error } = await supabase.from('profiles').upsert([{ id: user.id, email: user.email, household_id: inviteCode, role: 'member', setup_status: 'readonly_user' }]);
+      if (!user) throw new Error('Inte inloggad.');
+      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      if (!uuidRegex.test(code)) {
+        throw new Error('Ogiltigt format på koden.');
+      }
+
+      const { error } = await supabase.rpc('join_household_by_code', { p_invite_code: code });
       if (error) throw error;
       
       sessionStorage.removeItem('setupWizardState');
       await refreshHousehold();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      setJoinError('❌ ' + err.message);
+      setJoinError('❌ ' + (err instanceof Error ? err.message : (err as { message?: string })?.message || 'Kunde inte gå med i hushållet.'));
+    } finally {
       setLoadingMsg('');
     }
   };
@@ -692,14 +741,17 @@ export default function SetupWizard() {
                   <div className="manual-card-title">{cat.icon} {cat.name}</div>
                   <input 
                     type="number" 
+                    step="0.01"
                     placeholder="0 kr" 
                     value={existing?.amount || ''} 
                     onChange={e => {
-                      const val = parseInt(e.target.value) || 0;
+                      const raw = parseFloat(e.target.value);
+                      const val = Number.isFinite(raw) ? Math.round(raw * 100) / 100 : 0;
+                      const accName = state.members[0]?.name.trim() || 'Konto';
                       if (val > 0) {
                         const newInc = existing 
                           ? state.incomes.map(i => i.name === cat.name ? { ...i, amount: val } : i)
-                          : [...state.incomes, { id: crypto.randomUUID(), name: cat.name, amount: val, account: state.members[0].name }];
+                          : [...state.incomes, { id: crypto.randomUUID(), name: cat.name, amount: val, account: accName }];
                         saveState({ incomes: newInc });
                       } else {
                         saveState({ incomes: state.incomes.filter(i => i.name !== cat.name) });
@@ -712,7 +764,15 @@ export default function SetupWizard() {
             })}
             
             {state.incomes.filter(i => i.isCustom).map(inc => (
-              <div key={inc.id} className="manual-card" style={{ border: '1px dashed var(--accent-color)' }}>
+              <div key={inc.id} className="manual-card" style={{ border: '1px dashed var(--accent-color)', position: 'relative' }}>
+                <button
+                  type="button"
+                  aria-label="Ta bort rad"
+                  onClick={() => saveState({ incomes: state.incomes.filter(i => i.id !== inc.id) })}
+                  style={{ position: 'absolute', top: '6px', right: '6px', background: 'rgba(244,63,94,0.2)', color: '#f43f5e', border: 'none', borderRadius: '4px', cursor: 'pointer', padding: '0.15rem 0.45rem', fontSize: '0.8rem' }}
+                >
+                  ✕
+                </button>
                 <input 
                   type="text" 
                   placeholder="Inkomstens namn..." 
@@ -726,10 +786,12 @@ export default function SetupWizard() {
                 />
                 <input 
                   type="number" 
+                  step="0.01"
                   placeholder="0 kr" 
                   value={inc.amount || ''} 
                   onChange={e => {
-                    const val = parseInt(e.target.value) || 0;
+                    const raw = parseFloat(e.target.value);
+                    const val = Number.isFinite(raw) ? Math.round(raw * 100) / 100 : 0;
                     const newInc = state.incomes.map(i => i.id === inc.id ? { ...i, amount: val } : i);
                     saveState({ incomes: newInc });
                   }}
@@ -739,7 +801,7 @@ export default function SetupWizard() {
             ))}
             
             <button 
-              onClick={() => saveState({ incomes: [...state.incomes, { id: crypto.randomUUID(), name: '', amount: 0, account: state.members[0].name, isCustom: true }] })}
+              onClick={() => saveState({ incomes: [...state.incomes, { id: crypto.randomUUID(), name: '', amount: 0, account: state.members[0]?.name.trim() || 'Konto', isCustom: true }] })}
               style={{ background: 'transparent', border: '2px dashed var(--border-color)', borderRadius: '12px', color: 'var(--text-secondary)', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '100px', fontSize: '1.1rem' }}
             >
               + Lägg till annan
@@ -755,14 +817,17 @@ export default function SetupWizard() {
                   <div className="manual-card-title">{cat.icon} {cat.name}</div>
                   <input 
                     type="number" 
+                    step="0.01"
                     placeholder="0 kr" 
                     value={existing?.amount || ''} 
                     onChange={e => {
-                      const val = parseInt(e.target.value) || 0;
+                      const raw = parseFloat(e.target.value);
+                      const val = Number.isFinite(raw) ? Math.round(raw * 100) / 100 : 0;
+                      const accName = state.members[0]?.name.trim() || 'Konto';
                       if (val > 0) {
                         const newBills = existing 
                           ? state.bills.map(b => b.name === cat.name ? { ...b, amount: val } : b)
-                          : [...state.bills, { id: crypto.randomUUID(), name: cat.name, amount: val, account: state.members[0].name, interval: 'all' }];
+                          : [...state.bills, { id: crypto.randomUUID(), name: cat.name, amount: val, account: accName, interval: 'all' }];
                         saveState({ bills: newBills });
                       } else {
                         saveState({ bills: state.bills.filter(b => b.name !== cat.name) });
@@ -775,7 +840,15 @@ export default function SetupWizard() {
             })}
 
             {state.bills.filter(b => b.isCustom).map(bill => (
-              <div key={bill.id} className="manual-card" style={{ border: '1px dashed var(--accent-color)' }}>
+              <div key={bill.id} className="manual-card" style={{ border: '1px dashed var(--accent-color)', position: 'relative' }}>
+                <button
+                  type="button"
+                  aria-label="Ta bort rad"
+                  onClick={() => saveState({ bills: state.bills.filter(b => b.id !== bill.id) })}
+                  style={{ position: 'absolute', top: '6px', right: '6px', background: 'rgba(244,63,94,0.2)', color: '#f43f5e', border: 'none', borderRadius: '4px', cursor: 'pointer', padding: '0.15rem 0.45rem', fontSize: '0.8rem' }}
+                >
+                  ✕
+                </button>
                 <input 
                   type="text" 
                   placeholder="Räkningens namn..." 
@@ -789,10 +862,12 @@ export default function SetupWizard() {
                 />
                 <input 
                   type="number" 
+                  step="0.01"
                   placeholder="0 kr" 
                   value={bill.amount || ''} 
                   onChange={e => {
-                    const val = parseInt(e.target.value) || 0;
+                    const raw = parseFloat(e.target.value);
+                    const val = Number.isFinite(raw) ? Math.round(raw * 100) / 100 : 0;
                     const newBills = state.bills.map(b => b.id === bill.id ? { ...b, amount: val } : b);
                     saveState({ bills: newBills });
                   }}
@@ -802,7 +877,7 @@ export default function SetupWizard() {
             ))}
 
             <button 
-              onClick={() => saveState({ bills: [...state.bills, { id: crypto.randomUUID(), name: '', amount: 0, account: state.members[0].name, interval: 'all', isCustom: true }] })}
+              onClick={() => saveState({ bills: [...state.bills, { id: crypto.randomUUID(), name: '', amount: 0, account: state.members[0]?.name.trim() || 'Konto', interval: 'all', isCustom: true }] })}
               style={{ background: 'transparent', border: '2px dashed var(--border-color)', borderRadius: '12px', color: 'var(--text-secondary)', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '100px', fontSize: '1.1rem' }}
             >
               + Lägg till annan
@@ -893,8 +968,9 @@ export default function SetupWizard() {
           <div style={{ display: 'flex', gap: '1rem' }}>
             <button onClick={() => setStep(2)} className="secondary-btn" style={{ flex: 1, padding: '1.2rem', borderRadius: '12px' }}>Ändra</button>
             <button 
-              onClick={() => {
-                if (paywallActive) {
+              onClick={async () => {
+                const isPaywallOn = await resolvePaywallActive();
+                if (isPaywallOn) {
                   setStep(5);
                 } else {
                   commitSetup(false);
@@ -957,7 +1033,7 @@ export default function SetupWizard() {
           </div>
 
           <button 
-            onClick={() => commitSetup(true)} 
+            onClick={() => commitSetup(Boolean(paywallActive))} 
             disabled={loadingMsg !== ''}
             style={{ 
               width: '100%',

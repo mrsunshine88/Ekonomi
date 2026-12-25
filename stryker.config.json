@@ -6,8 +6,8 @@
   },
   "checkers": [],
   "mutate": [
-    "src/engine/paymentIds.ts",
-    "src/engine/snapshots.ts"
+    "src/utils/bankParser.ts",
+    "src/utils/normalization.ts"
   ],
   "coverageAnalysis": "perTest",
   "timeoutMS": 3000,

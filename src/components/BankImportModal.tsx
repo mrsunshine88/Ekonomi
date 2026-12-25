@@ -74,12 +74,13 @@ export default function BankImportModal({ parseResult, accounts, profiles, onCon
     });
   };
 
+  const isRowImportable = (r: ParsedBankRow) =>
+    (r.selectedAsBill && (Boolean(isPrivateMode) || Boolean(r.selectedAccountId))) ||
+    (r.selectedAsIncome && Boolean(r.selectedUserId));
+
   const handleConfirm = () => {
     // Return rows with their learnRule preference embedded, so ManageBills knows whether to save the rule
-    const selected = rows.filter(r => 
-      (r.selectedAsBill && r.selectedAccountId) || 
-      (r.selectedAsIncome && r.selectedUserId)
-    ).map(r => {
+    const selected = rows.filter(isRowImportable).map(r => {
        const originalIndex = rows.findIndex(x => x === r);
        return {
          ...r,
@@ -93,7 +94,7 @@ export default function BankImportModal({ parseResult, accounts, profiles, onCon
   const suggestedBillRows = rows.filter(r => r.isSuggestedBill);
   const otherRows = rows.filter(r => !r.isSuggestedBill && !r.isSuggestedIncome);
   
-  const selectedCount = rows.filter(r => r.selectedAsBill || r.selectedAsIncome).length;
+  const selectedCount = rows.filter(isRowImportable).length;
   const autoRecognizedCount = rows.filter(r => r.matchLevel === 'confirmed' || r.matchLevel === 'new_discovery').length;
   const needsReviewCount = rows.filter(r => r.matchLevel === 'needs_review').length;
 
@@ -258,7 +259,7 @@ export default function BankImportModal({ parseResult, accounts, profiles, onCon
                           {isExpanded ? '▲ Dölj varför' : '▼ Visa varför'}
                         </button>
                         
-                        {row.selectedAsIncome && (
+                        {row.selectedAsIncome && !isPrivateMode && (
                           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
                             <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.85rem', color: 'var(--text-secondary)', cursor: 'pointer' }}>
                               <input 

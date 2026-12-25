@@ -119,7 +119,7 @@ interface StoreState {
   stopDemo: () => void;
   logDemoVisit: (view: string) => void;
 
-  saveIncome: (income: Omit<Income, 'id' | 'userId'> & { id?: string }) => Promise<void>;
+  saveIncome: (income: Omit<Income, 'id' | 'userId'> & { id?: string; userId?: string }) => Promise<boolean>;
   removeIncome: (id: string) => Promise<void>;
 
   initCloud: (householdId: string | null, userId: string | null) => void;
@@ -127,10 +127,10 @@ interface StoreState {
   cleanup: () => void;
   
   updateBillAmount: (monthId: string, billId: string, amount: number, amortization?: number) => Promise<void>;
-  addBill: (bill: BillDefinition) => Promise<void>;
-  createOnboardingPayments: (payments: Omit<BillDefinition, 'id' | 'startMonth'>[]) => Promise<void>;
+  addBill: (bill: BillDefinition) => Promise<boolean>;
+  createOnboardingPayments: (payments: Omit<BillDefinition, 'id' | 'startMonth'>[]) => Promise<boolean>;
   removeBill: (billId: string) => Promise<void>;
-  updateBill: (bill: BillDefinition) => Promise<void>;
+  updateBill: (bill: BillDefinition) => Promise<boolean>;
   addAccount: (account: Account) => Promise<void>;
   removeAccount: (accountId: string) => Promise<void>;
   updateAccount: (account: Account) => Promise<void>;
@@ -139,13 +139,13 @@ interface StoreState {
   togglePaymentStatus: (monthId: string, paymentId: string) => Promise<void>;
   confirmAnomaly: (monthId: string, billId: string) => Promise<void>;
   unlockAccount: (monthId: string, accountId: string) => Promise<void>;
-  updateSettings: (settingsUpdates: Partial<AppState['settings']> | undefined) => Promise<void>;
+  updateSettings: (settingsUpdates: Partial<AppState['settings']> | undefined) => Promise<boolean>;
   toggleSharePrivateEconomy: (share: boolean) => Promise<void>;
   
   updatePrivateBillAmount: (monthId: string, billId: string, amount: number, amortization?: number) => Promise<void>;
-  addPrivateBill: (bill: PrivateBill) => Promise<void>;
+  addPrivateBill: (bill: PrivateBill) => Promise<boolean>;
   removePrivateBill: (billId: string) => Promise<void>;
-  updatePrivateBill: (bill: PrivateBill) => Promise<void>;
+  updatePrivateBill: (bill: PrivateBill) => Promise<boolean>;
   copyPrivateFromPreviousMonth: (monthId: string) => Promise<void>;
   confirmPrivateAnomaly: (monthId: string, billId: string) => Promise<void>;
   togglePrivateLock: (monthId: string) => Promise<void>;
@@ -771,11 +771,11 @@ export const useStore = create<StoreState>((set, get) => ({
   },
 
   createOnboardingPayments: async (payments) => {
-    if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
+    if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return false; }
     
     const currentMonth = new Date().toISOString().slice(0, 7);
     const { householdId, state, isDemoMode } = get();
-    if (!isDemoMode && !householdId) return;
+    if (!isDemoMode && !householdId) return false;
 
     const newBills = payments.map(p => ({
       id: crypto.randomUUID(),
@@ -792,7 +792,7 @@ export const useStore = create<StoreState>((set, get) => ({
         showSwishSummary: false,
         showTransferSummary: false
       });
-      return;
+      return true;
     }
 
     const { error } = await safeDb(
@@ -802,8 +802,8 @@ export const useStore = create<StoreState>((set, get) => ({
         name: b.name,
         account_id: b.accountId,
         default_amount: b.defaultAmount,
-        start_month: b.startMonth,
-        end_month: b.endMonth,
+        start_month: b.startMonth ?? null,
+        end_month: b.endMonth ?? null,
         interval: b.interval,
         warn_if_zero: b.warnIfZero,
         split_type: b.splitType,
@@ -816,42 +816,39 @@ export const useStore = create<StoreState>((set, get) => ({
       }
     );
 
-    if (error) return;
+    if (error) return false;
 
     await get().updateSettings({ 
       showTopTotal: true, 
       showSwishSummary: false, 
       showTransferSummary: false 
     });
+    return true;
   },
 
   addBill: async (bill) => {
-    if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
+    if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return false; }
     const parseRes = safeParseBill(bill);
     if (!parseRes.success) {
       toast.error(parseRes.error.issues[0].message);
-      return;
+      return false;
     }
     const validBill = parseRes.data as BillDefinition;
 
-    // Sätt start_month för att undvika att räkningen syns bakåt i tiden
-    const currentMonth = new Date().toISOString().slice(0, 7);
-    if (!validBill.startMonth) {
-      validBill.startMonth = currentMonth;
-    }
-
     const { householdId, state } = get();
     set({ state: { ...state, bills: [...state.bills, validBill] } });
-    if (get().isDemoMode) return;
+    if (get().isDemoMode) return true;
     if (householdId) {
-      await safeDb(
-        supabase.from('bills').insert({ id: validBill.id, household_id: householdId, name: validBill.name, account_id: validBill.accountId, split_type: validBill.splitType, custom_split: validBill.customSplit, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_loan: validBill.isLoan, total_debt: validBill.totalDebt, fixed_fee: validBill.fixedFee, is_auto_transfer: validBill.isAutoTransfer, start_month: validBill.startMonth, end_month: validBill.endMonth }),
+      const { error } = await safeDb(
+        supabase.from('bills').insert({ id: validBill.id, household_id: householdId, name: validBill.name, account_id: validBill.accountId, split_type: validBill.splitType, custom_split: validBill.customSplit ?? null, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_loan: validBill.isLoan, total_debt: validBill.totalDebt ?? null, fixed_fee: validBill.fixedFee, is_auto_transfer: validBill.isAutoTransfer || null, start_month: validBill.startMonth ?? null, end_month: validBill.endMonth ?? null }),
         () => {
           const latest = get().state;
           set({ state: { ...latest, bills: latest.bills.filter(b => b.id !== validBill.id) } });
         }
       );
+      return !error;
     }
+    return true;
   },
 
   removeBill: async (billId) => {
@@ -873,28 +870,30 @@ export const useStore = create<StoreState>((set, get) => ({
   },
 
   updateBill: async (bill) => {
-    if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
+    if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return false; }
     const parseRes = safeParseBill(bill);
     if (!parseRes.success) {
       toast.error(parseRes.error.issues[0].message);
-      return;
+      return false;
     }
     const validBill = parseRes.data as BillDefinition;
 
     const { householdId, state } = get();
     const prevBill = state.bills.find(b => b.id === validBill.id);
     set({ state: { ...state, bills: state.bills.map(b => b.id === validBill.id ? validBill : b) } });
-    if (get().isDemoMode) return;
+    if (get().isDemoMode) return true;
     if (householdId) {
-      await safeDb(
-        supabase.from('bills').update({ name: validBill.name, account_id: validBill.accountId, split_type: validBill.splitType, custom_split: validBill.customSplit, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_loan: validBill.isLoan, total_debt: validBill.totalDebt, fixed_fee: validBill.fixedFee, is_auto_transfer: validBill.isAutoTransfer || null, start_month: validBill.startMonth, end_month: validBill.endMonth }).eq('id', validBill.id).eq('household_id', householdId),
+      const { error } = await safeDb(
+        supabase.from('bills').update({ name: validBill.name, account_id: validBill.accountId, split_type: validBill.splitType, custom_split: validBill.customSplit ?? null, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_loan: validBill.isLoan, total_debt: validBill.totalDebt ?? null, fixed_fee: validBill.fixedFee, is_auto_transfer: validBill.isAutoTransfer || null, start_month: validBill.startMonth ?? null, end_month: validBill.endMonth ?? null }).eq('id', validBill.id).eq('household_id', householdId),
         () => {
           if (!prevBill) return;
           const latest = get().state;
           set({ state: { ...latest, bills: latest.bills.map(b => b.id === validBill.id ? prevBill : b) } });
         }
       );
+      return !error;
     }
+    return true;
   },
 
   addAccount: async (account) => {
@@ -1247,12 +1246,12 @@ export const useStore = create<StoreState>((set, get) => ({
   },
 
   updateSettings: async (settingsUpdates) => {
-    if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
-    if (!settingsUpdates) return;
+    if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return false; }
+    if (!settingsUpdates) return false;
     const { householdId, state } = get();
     const prevSettings = state.settings;
     set({ state: { ...state, settings: { ...state.settings, ...settingsUpdates } } });
-    if (get().isDemoMode) return;
+    if (get().isDemoMode) return true;
     if (householdId) {
       const payload: Record<string, unknown> = { household_id: householdId };
       if (settingsUpdates.showSummary !== undefined) payload.show_summary = settingsUpdates.showSummary;
@@ -1263,14 +1262,16 @@ export const useStore = create<StoreState>((set, get) => ({
       if (settingsUpdates.showTopTotal !== undefined) payload.show_top_total = settingsUpdates.showTopTotal;
       if (settingsUpdates.showPrivateTopTotal !== undefined) payload.show_private_top_total = settingsUpdates.showPrivateTopTotal;
       
-      await safeDb(
+      const { error } = await safeDb(
         supabase.from('household_settings').upsert(payload, { onConflict: 'household_id' }),
         () => {
           const latest = get().state;
           set({ state: { ...latest, settings: prevSettings } });
         }
       );
+      return !error;
     }
+    return true;
   },
 
   toggleSharePrivateEconomy: async (share: boolean) => {
@@ -1422,32 +1423,28 @@ export const useStore = create<StoreState>((set, get) => ({
   },
 
   addPrivateBill: async (bill) => {
-    if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
+    if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return false; }
     const parseRes = safeParsePrivateBill(bill);
     if (!parseRes.success) {
       toast.error(parseRes.error.issues[0].message);
-      return;
+      return false;
     }
     const validBill = parseRes.data as PrivateBill;
 
-    // Sätt start_month för att undvika att räkningen syns bakåt i tiden
-    const currentMonth = new Date().toISOString().slice(0, 7);
-    if (!validBill.startMonth) {
-      validBill.startMonth = currentMonth;
-    }
-
     const { householdId, userId, state } = get();
     set({ state: { ...state, privateBills: [...(state.privateBills||[]), validBill] } });
-    if (get().isDemoMode) return;
+    if (get().isDemoMode) return true;
     if (householdId && userId) {
-      await safeDb(
-        supabase.from('private_bills').insert({ id: validBill.id, household_id: householdId, user_id: userId, name: validBill.name, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_shared: validBill.isShared, is_loan: validBill.isLoan, total_debt: validBill.totalDebt, fixed_fee: validBill.fixedFee, start_month: validBill.startMonth, end_month: validBill.endMonth }),
+      const { error } = await safeDb(
+        supabase.from('private_bills').insert({ id: validBill.id, household_id: householdId, user_id: userId, name: validBill.name, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_shared: validBill.isShared, is_loan: validBill.isLoan, total_debt: validBill.totalDebt ?? null, fixed_fee: validBill.fixedFee, start_month: validBill.startMonth ?? null, end_month: validBill.endMonth ?? null }),
         () => {
           const latest = get().state;
           set({ state: { ...latest, privateBills: (latest.privateBills || []).filter(b => b.id !== validBill.id) } });
         }
       );
+      return !error;
     }
+    return true;
   },
 
   removePrivateBill: async (billId) => {
@@ -1469,28 +1466,30 @@ export const useStore = create<StoreState>((set, get) => ({
   },
 
   updatePrivateBill: async (bill) => {
-    if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
+    if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return false; }
     const parseRes = safeParsePrivateBill(bill);
     if (!parseRes.success) {
       toast.error(parseRes.error.issues[0].message);
-      return;
+      return false;
     }
     const validBill = parseRes.data as PrivateBill;
 
     const { householdId, userId, state } = get();
     const prevBill = (state.privateBills || []).find(b => b.id === validBill.id);
     set({ state: { ...state, privateBills: (state.privateBills||[]).map(b => b.id === validBill.id ? validBill : b) } });
-    if (get().isDemoMode) return;
+    if (get().isDemoMode) return true;
     if (householdId && userId) {
-      await safeDb(
-        supabase.from('private_bills').update({ name: validBill.name, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_shared: validBill.isShared, is_loan: validBill.isLoan, total_debt: validBill.totalDebt, fixed_fee: validBill.fixedFee, start_month: validBill.startMonth, end_month: validBill.endMonth }).eq('id', validBill.id).eq('household_id', householdId).eq('user_id', userId),
+      const { error } = await safeDb(
+        supabase.from('private_bills').update({ name: validBill.name, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_shared: validBill.isShared, is_loan: validBill.isLoan, total_debt: validBill.totalDebt ?? null, fixed_fee: validBill.fixedFee, start_month: validBill.startMonth ?? null, end_month: validBill.endMonth ?? null }).eq('id', validBill.id).eq('household_id', householdId).eq('user_id', userId),
         () => {
           if (!prevBill) return;
           const latest = get().state;
           set({ state: { ...latest, privateBills: (latest.privateBills || []).map(b => b.id === validBill.id ? prevBill : b) } });
         }
       );
+      return !error;
     }
+    return true;
   },
 
   copyPrivateFromPreviousMonth: async (monthId) => {
@@ -1852,17 +1851,22 @@ export const useStore = create<StoreState>((set, get) => ({
     }
   },
 
-  saveIncome: async (income: { id?: string, name: string, amount: number, type: 'fixed' | 'variable', payDate?: string, includeInProportionalSplit?: boolean }) => {
-    if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return; }
+  saveIncome: async (income: { id?: string; userId?: string; name: string; amount: number; type: 'fixed' | 'variable'; payDate?: string; includeInProportionalSplit?: boolean }) => {
+    if (!navigator.onLine) { toast.error('Du är offline. Ändringen sparades inte.', { id: 'offline' }); return false; }
     const { householdId, userId, state, isDemoMode } = get();
     const activeUserId = isDemoMode ? (userId || 'demo_user_1') : userId;
-    if (!isDemoMode && (!householdId || !activeUserId)) return;
-    if (!activeUserId) return;
+    if (!isDemoMode && (!householdId || !activeUserId)) return false;
+    if (!activeUserId) return false;
+
+    const householdMemberIds = new Set((state.householdProfiles || []).map(p => p.id));
+    const targetUserId = income.userId && (income.userId === activeUserId || householdMemberIds.has(income.userId))
+      ? income.userId
+      : activeUserId;
 
     const incomeId = income.id || crypto.randomUUID();
     const newIncome: Income = {
       id: incomeId,
-      userId: activeUserId,
+      userId: targetUserId,
       name: income.name,
       amount: income.amount,
       type: income.type,
@@ -1881,13 +1885,13 @@ export const useStore = create<StoreState>((set, get) => ({
     }
     set({ state: { ...state, incomes: newList } });
 
-    if (isDemoMode) return;
+    if (isDemoMode) return true;
 
-    await safeDb(
+    const { error } = await safeDb(
       supabase.from('user_incomes').upsert({
         id: incomeId,
         household_id: householdId,
-        user_id: activeUserId,
+        user_id: targetUserId,
         name: income.name,
         amount: income.amount,
         type: income.type,
@@ -1904,6 +1908,7 @@ export const useStore = create<StoreState>((set, get) => ({
         }
       }
     );
+    return !error;
   },
 
 

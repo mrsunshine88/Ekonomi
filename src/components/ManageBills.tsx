@@ -1,12 +1,12 @@
 import { useState, useEffect } from 'react';
-import type { BillDefinition, PaymentInterval, PrivateBill, HouseholdImportRule } from '../types';
+import type { Account, BillDefinition, PaymentInterval, PrivateBill, HouseholdImportRule } from '../types';
 import { useStore } from '../store';
 import { createPortal } from 'react-dom';
 import { useAuth } from '../AuthContext';
 import toast from 'react-hot-toast';
 import * as xlsx from 'xlsx';
 import BankImportModal from './BankImportModal';
-import { parseBankData } from '../utils/bankParser';
+import { parseBankAmount, parseBankData } from '../utils/bankParser';
 import type { BankParseResult, ParsedBankRow } from '../utils/bankParser';
 import { supabase } from '../supabase';
 import PaywallModal from './PaywallModal';
@@ -14,6 +14,20 @@ import { normalizeLearningString } from '../utils/normalization';
 import { trackFunnelEvent } from '../hooks/useFunnelTracker';
 import { getLockedAccountIds, parsePaymentId, TOP_TOTAL_LOCK, TOP_TOTAL_ONLY_ACTION } from '../engine/paymentIds';
 import { isPrivateMonthLockedForUser } from '../engine/snapshots';
+
+type ManageTab = 'bills' | 'accounts' | 'locks' | 'general' | 'salary';
+
+const getCurrentMonthStr = (): string => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
+
+// SE-041: Always anchor to day 1 before advancing month to prevent Jan 31 -> Mar overflow
+const getNextMonthStr = (): string => {
+  const now = new Date();
+  const next = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  return `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}`;
+};
 
 interface Props {
   readOnly?: boolean;
@@ -42,13 +56,22 @@ export default function ManageBills({ readOnly }: Props) {
   const householdProfiles = useStore(s => s.state.householdProfiles) || [];
   const updateProfileAccount = useStore(s => s.updateProfileAccount);
   const personAccounts = state.accounts.filter(a => a.type === 'person');
-  const [activeTab, setActiveTab] = useState<'bills' | 'accounts' | 'locks' | 'general' | 'salary'>(() => {
-    return (localStorage.getItem('settingsActiveTab') as any) || 'bills';
+  const [activeTab, setActiveTab] = useState<ManageTab>(() => {
+    const saved = localStorage.getItem('settingsActiveTab');
+    if (saved === 'bills' || saved === 'accounts' || saved === 'locks' || saved === 'general' || saved === 'salary') {
+      return saved;
+    }
+    return 'bills';
   });
 
+  const effectiveTab: ManageTab =
+    role !== 'owner' && (activeTab === 'accounts' || activeTab === 'general')
+      ? 'bills'
+      : activeTab;
+
   useEffect(() => {
-    localStorage.setItem('settingsActiveTab', activeTab);
-  }, [activeTab]);
+    localStorage.setItem('settingsActiveTab', effectiveTab);
+  }, [effectiveTab]);
   
   // New/Edit Bill State
   const [editingBillId, setEditingBillId] = useState<string | null>(null);
@@ -90,30 +113,52 @@ export default function ManageBills({ readOnly }: Props) {
   const [fixedIncludeProportional, setFixedIncludeProportional] = useState(true);
   const [variableIncludeProportional, setVariableIncludeProportional] = useState(true);
 
-  const [editingIncomeId, setEditingIncomeId] = useState<string | null>(null);
+  const [editingFixedIncomeId, setEditingFixedIncomeId] = useState<string | null>(null);
+  const [editingVariableIncomeId, setEditingVariableIncomeId] = useState<string | null>(null);
   const [showPaywall, setShowPaywall] = useState(false);
   const [successModalMsg, setSuccessModalMsg] = useState('');
 
-  const handleSaveBill = () => {
+  // SE-061: Derive valid account ID whenever accounts finish loading or change
+  const effectiveBillAccount =
+    newBillAccount && state.accounts.some(a => a.id === newBillAccount)
+      ? newBillAccount
+      : (state.accounts[0]?.id || '');
+
+  const handleSaveBill = async () => {
     if (readOnly) { setShowPaywall(true); return; } if (!realUser) { openAuthModal(); return; }
     if (!newBillName.trim()) return;
-    if (newBillScope === 'shared' && !newBillAccount) return;
+    if (newBillScope === 'shared' && !effectiveBillAccount) return;
     
-    const getCurrentMonthStr = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
-    const getNextMonthStr = () => { const d = new Date(); d.setMonth(d.getMonth() + 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
-    
-    let finalStartMonth = undefined;
+    let finalStartMonth: string | undefined = undefined;
     if (startMonthOption === 'current') finalStartMonth = getCurrentMonthStr();
     else if (startMonthOption === 'next') finalStartMonth = getNextMonthStr();
     else if (startMonthOption === 'custom' && startMonthCustom) finalStartMonth = startMonthCustom;
 
-    let finalEndMonth = undefined;
+    let finalEndMonth: string | undefined = undefined;
     if (endMonthOption === 'current') finalEndMonth = getCurrentMonthStr();
     else if (endMonthOption === 'next') finalEndMonth = getNextMonthStr();
     else if (endMonthOption === 'custom' && endMonthCustom) finalEndMonth = endMonthCustom;
 
+    if (finalStartMonth && finalEndMonth && finalStartMonth > finalEndMonth) {
+      toast.error('Startmånad kan inte vara senare än stoppmånad.');
+      return;
+    }
+
+    if (newBillScope === 'shared' && newBillSplit === 'custom') {
+      const splitValues = Object.values(newBillCustomSplit);
+      const splitSum = splitValues.reduce((acc, v) => acc + (Number(v) || 0), 0);
+      if (splitValues.length === 0 || Math.abs(splitSum - 100) > 0.01) {
+        toast.error('Anpassad fördelning måste summera till exakt 100%.');
+        return;
+      }
+    }
+
+    let ok: boolean;
     if (newBillScope === 'private') {
       if (!user) return;
+      const existingPrivate = editingBillId
+        ? (state.privateBills || []).find(b => b.id === editingBillId)
+        : undefined;
       const billData: PrivateBill = {
         id: editingBillId || crypto.randomUUID(),
         name: newBillName,
@@ -122,21 +167,17 @@ export default function ManageBills({ readOnly }: Props) {
         customMonths: newBillInterval === 'custom' ? newBillCustomMonths : undefined,
         warnIfZero: newBillWarn, startMonth: finalStartMonth, endMonth: finalEndMonth,
         userId: user.id,
-        isShared: false, // default, can be toggled in private view
+        isShared: existingPrivate ? existingPrivate.isShared : false,
         isLoan: newBillIsLoan,
         totalDebt: newBillTotalDebt === '' ? undefined : parseFloat(newBillTotalDebt),
         fixedFee: newBillFixedFee === '' ? 0 : parseFloat(newBillFixedFee)
       };
-      if (editingBillId) {
-        onUpdatePrivateBill(billData);
-      } else {
-        onAddPrivateBill(billData);
-      }
+      ok = editingBillId ? await onUpdatePrivateBill(billData) : await onAddPrivateBill(billData);
     } else {
       const billData: BillDefinition = {
         id: editingBillId || crypto.randomUUID(),
         name: newBillName,
-        accountId: newBillAccount,
+        accountId: effectiveBillAccount,
         splitType: newBillSplit,
         defaultAmount: newBillDefault === '' ? 0 : parseFloat(newBillDefault),
         interval: newBillInterval,
@@ -148,12 +189,10 @@ export default function ManageBills({ readOnly }: Props) {
         isAutoTransfer: newBillAutoTransfer || undefined,
         customSplit: newBillSplit === 'custom' ? newBillCustomSplit : undefined
       };
-      if (editingBillId) {
-        onUpdateBill(billData);
-      } else {
-        onAddBill(billData);
-      }
+      ok = editingBillId ? await onUpdateBill(billData) : await onAddBill(billData);
     }
+
+    if (!ok) return;
     
     const wasEditing = !!editingBillId;
     
@@ -172,10 +211,6 @@ export default function ManageBills({ readOnly }: Props) {
       setStartMonthCustom('');
       setEndMonthOption('never');
       setEndMonthCustom('');
-    setStartMonthOption('always');
-    setStartMonthCustom('');
-    setEndMonthOption('never');
-    setEndMonthCustom('');
       setNewBillCustomSplit({});
     }
 
@@ -192,8 +227,6 @@ export default function ManageBills({ readOnly }: Props) {
     setNewBillCustomSplit(bill.customSplit || {});
     setNewBillDefault(bill.defaultAmount ? bill.defaultAmount.toString() : '');
     setNewBillInterval(bill.interval || 'all');
-        const getCurrentMonthStr = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
-    const getNextMonthStr = () => { const d = new Date(); d.setMonth(d.getMonth() + 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
     
     if (bill.startMonth) { 
       if (bill.startMonth === getCurrentMonthStr()) { setStartMonthOption('current'); setStartMonthCustom(''); }
@@ -211,11 +244,12 @@ export default function ManageBills({ readOnly }: Props) {
     setNewBillIsLoan(bill.isLoan || false);
     setNewBillTotalDebt(bill.totalDebt !== undefined ? bill.totalDebt.toString() : '');
     setNewBillFixedFee(bill.fixedFee !== undefined ? bill.fixedFee.toString() : '');
-    const autoT: any = bill.isAutoTransfer;
-    let initAuto = '';
-    if (autoT === true || autoT === 'true') initAuto = 'all';
-    else if (autoT === false || autoT === 'false' || !autoT) initAuto = '';
-    else initAuto = String(autoT);
+    const autoT: unknown = bill.isAutoTransfer;
+    const initAuto = (autoT === true || autoT === 'true')
+      ? 'all'
+      : (autoT === false || autoT === 'false' || !autoT)
+        ? ''
+        : String(autoT);
     setNewBillAutoTransfer(initAuto);
     
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -239,14 +273,11 @@ export default function ManageBills({ readOnly }: Props) {
   };
 
   
-  const handleConfirmStop = () => {
+  const handleConfirmStop = async () => {
     if (readOnly) { setShowPaywall(true); return; } if (!realUser) { openAuthModal(); return; }
     if (!billToStop) return;
-    
-    const getCurrentMonthStr = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
-    const getNextMonthStr = () => { const d = new Date(); d.setMonth(d.getMonth() + 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
 
-    let finalEndMonth = undefined;
+    let finalEndMonth: string | undefined = undefined;
     if (stopMonthOption === 'current') finalEndMonth = getCurrentMonthStr();
     else if (stopMonthOption === 'next') finalEndMonth = getNextMonthStr();
     else if (stopMonthOption === 'custom' && stopCustomMonth) finalEndMonth = stopCustomMonth;
@@ -256,25 +287,28 @@ export default function ManageBills({ readOnly }: Props) {
       return;
     }
 
+    let ok = false;
     if (billToStop.type === 'shared') {
       const bill = state.bills.find(b => b.id === billToStop.id);
-      if (bill) onUpdateBill({ ...bill, endMonth: finalEndMonth });
+      if (bill) ok = await onUpdateBill({ ...bill, endMonth: finalEndMonth });
     } else {
       const bill = (state.privateBills || []).find(b => b.id === billToStop.id);
-      if (bill) onUpdatePrivateBill({ ...bill, endMonth: finalEndMonth });
+      if (bill) ok = await onUpdatePrivateBill({ ...bill, endMonth: finalEndMonth });
     }
 
-    setBillToStop(null);
-    toast.success('✅ Räkning stoppad!');
+    if (ok) {
+      setBillToStop(null);
+      toast.success('✅ Räkning stoppad!');
+    }
   };
 
   const handleConfirmDelete = async () => {
     if (readOnly) { setShowPaywall(true); return; } if (!realUser) { openAuthModal(); return; }
     if (!billToDelete) return;
     if (billToDelete.type === 'shared') {
-      onRemoveBill(billToDelete.id);
+      await onRemoveBill(billToDelete.id);
     } else {
-      onRemovePrivateBill(billToDelete.id);
+      await onRemovePrivateBill(billToDelete.id);
     }
     setBillToDelete(null);
     toast.success('✅ Räkning borttagen!');
@@ -284,13 +318,21 @@ export default function ManageBills({ readOnly }: Props) {
     setEditingBillId(null);
     setNewBillScope('shared');
     setNewBillName('');
+    setNewBillAccount(state.accounts[0]?.id || '');
+    setNewBillSplit('equal');
+    setNewBillCustomSplit({});
     setNewBillDefault('');
     setNewBillWarn(false);
     setNewBillIsLoan(false);
     setNewBillTotalDebt('');
+    setNewBillFixedFee('');
     setNewBillAutoTransfer('');
     setNewBillInterval('all');
     setNewBillCustomMonths([]);
+    setStartMonthOption('always');
+    setStartMonthCustom('');
+    setEndMonthOption('never');
+    setEndMonthCustom('');
   };
 
   const handleAddAccount = () => {
@@ -316,8 +358,13 @@ export default function ManageBills({ readOnly }: Props) {
     let learnedCount = 0;
     
     // Fetch household_id
-    const { data: profile } = await supabase.from('profiles').select('household_id').eq('id', user?.id).single();
+    const { data: profile } = isDemoMode
+      ? { data: null }
+      : await supabase.from('profiles').select('household_id').eq('id', user?.id).single();
     const householdId = profile?.household_id;
+
+    // SE-045: Keep local working cache of household rules during import loop to prevent duplicate inserts
+    const workingRules: HouseholdImportRule[] = householdRules.map(r => ({ ...r }));
 
     for (const row of selectedRows) {
       if (row.isIncoming) {
@@ -329,23 +376,31 @@ export default function ManageBills({ readOnly }: Props) {
           name: row.rawDescription.trim(),
           amount: row.amount,
           type: 'variable' as const,
-          payDate: row.date // 'YYYY-MM-DD'
+          payDate: /^\d{4}-\d{2}-\d{2}$/.test(row.date) ? row.date : undefined
         };
-        await saveIncome(incomeData);
-        addedCount++;
+        const savedOk = await saveIncome(incomeData);
+        if (savedOk) addedCount++;
         
-        if (householdId && row.shouldLearnRule !== false) {
-          const existingRule = householdRules.find(r => r.search_string === row.normalizedDescription);
+        if (householdId && !isDemoMode && row.shouldLearnRule !== false) {
+          const existingRule = workingRules.find(r => r.search_string === row.normalizedDescription && !r.is_bill);
           if (existingRule) {
-            await supabase.from('household_import_rules')
+            const nextCount = existingRule.usage_count + 1;
+            const { error: ruleErr } = await supabase.from('household_import_rules')
               .update({ 
-                usage_count: existingRule.usage_count + 1, 
+                usage_count: nextCount, 
                 last_seen_at: new Date().toISOString() 
               })
               .eq('id', existingRule.id);
-            learnedCount++;
+            if (!ruleErr) {
+              existingRule.usage_count = nextCount;
+              learnedCount++;
+            } else {
+              console.error('Failed to update income import rule:', ruleErr);
+            }
           } else {
-            await supabase.from('household_import_rules').insert({
+            const newRuleId = crypto.randomUUID();
+            const { error: ruleErr } = await supabase.from('household_import_rules').insert({
+              id: newRuleId,
               household_id: householdId,
               search_string: row.normalizedDescription,
               target_id: row.selectedUserId,
@@ -355,25 +410,39 @@ export default function ManageBills({ readOnly }: Props) {
               usage_count: 1,
               matched_examples: [row.rawDescription]
             });
-            learnedCount++;
+            if (!ruleErr) {
+              workingRules.push({
+                id: newRuleId,
+                household_id: householdId,
+                search_string: row.normalizedDescription,
+                target_id: row.selectedUserId,
+                rule_target_type: 'USER',
+                is_bill: false,
+                rule_type: 'USER',
+                usage_count: 1,
+                matched_examples: [row.rawDescription],
+                last_seen_at: new Date().toISOString()
+              });
+              learnedCount++;
+            } else {
+              console.error('Failed to insert income import rule:', ruleErr);
+            }
             
-            // Log to global learning (Phase 1) - EJ i demo-läge
-            if (!isDemoMode) {
-              const globalName = normalizeLearningString(row.rawDescription);
-              if (globalName) {
-                await supabase.from('global_learning_votes').upsert({
-                  household_id: householdId,
-                  normalized_name: globalName,
-                  transaction_direction: 'IN',
-                  category: 'VARIABLE_INCOME',
-                  source: 'BANK_IMPORT',
-                  normalization_version: 1,
-                  is_active: true,
-                  updated_at: new Date().toISOString()
-                }, {
-                  onConflict: 'household_id, normalized_name, transaction_direction, category'
-                });
-              }
+            const globalName = normalizeLearningString(row.rawDescription);
+            if (globalName) {
+              const { error: voteErr } = await supabase.from('global_learning_votes').upsert({
+                household_id: householdId,
+                normalized_name: globalName,
+                transaction_direction: 'IN',
+                category: 'VARIABLE_INCOME',
+                source: 'BANK_IMPORT',
+                normalization_version: 1,
+                is_active: true,
+                updated_at: new Date().toISOString()
+              }, {
+                onConflict: 'household_id, normalized_name, transaction_direction, category'
+              });
+              if (voteErr) console.error('Failed to log global income vote:', voteErr);
             }
           }
         }
@@ -390,14 +459,14 @@ export default function ManageBills({ readOnly }: Props) {
             warnIfZero: true,
             isArchived: false,
             isShared: false,
-            startMonth: new Date().toISOString().substring(0, 7)
+            startMonth: getCurrentMonthStr()
           };
-          await onAddPrivateBill(privateBillData);
-          addedCount++;
+          const savedOk = await onAddPrivateBill(privateBillData);
+          if (savedOk) addedCount++;
         } else {
           if (!row.selectedAccountId) continue;
           
-          let account = state.accounts.find(a => a.id === row.selectedAccountId);
+          const account = state.accounts.find(a => a.id === row.selectedAccountId);
           if (!account) continue;
 
           const billData: BillDefinition = {
@@ -407,23 +476,32 @@ export default function ManageBills({ readOnly }: Props) {
             splitType: 'equal',
             defaultAmount: row.amount,
             interval: 'all',
-            warnIfZero: true
+            warnIfZero: true,
+            startMonth: getCurrentMonthStr()
           };
-          await onAddBill(billData);
-          addedCount++;
+          const savedOk = await onAddBill(billData);
+          if (savedOk) addedCount++;
           
-          if (householdId && row.shouldLearnRule !== false) {
-            const existingRule = householdRules.find(r => r.search_string === row.normalizedDescription);
+          if (householdId && !isDemoMode && row.shouldLearnRule !== false) {
+            const existingRule = workingRules.find(r => r.search_string === row.normalizedDescription && r.is_bill);
             if (existingRule) {
-              await supabase.from('household_import_rules')
+              const nextCount = existingRule.usage_count + 1;
+              const { error: ruleErr } = await supabase.from('household_import_rules')
                 .update({ 
-                  usage_count: existingRule.usage_count + 1, 
+                  usage_count: nextCount, 
                   last_seen_at: new Date().toISOString() 
                 })
                 .eq('id', existingRule.id);
-              learnedCount++;
+              if (!ruleErr) {
+                existingRule.usage_count = nextCount;
+                learnedCount++;
+              } else {
+                console.error('Failed to update bill import rule:', ruleErr);
+              }
             } else {
-              await supabase.from('household_import_rules').insert({
+              const newRuleId = crypto.randomUUID();
+              const { error: ruleErr } = await supabase.from('household_import_rules').insert({
+                id: newRuleId,
                 household_id: householdId,
                 search_string: row.normalizedDescription,
                 target_id: account.id,
@@ -433,31 +511,47 @@ export default function ManageBills({ readOnly }: Props) {
                 usage_count: 1,
                 matched_examples: [row.rawDescription]
               });
-              learnedCount++;
+              if (!ruleErr) {
+                workingRules.push({
+                  id: newRuleId,
+                  household_id: householdId,
+                  search_string: row.normalizedDescription,
+                  target_id: account.id,
+                  rule_target_type: 'ACCOUNT',
+                  is_bill: true,
+                  rule_type: 'USER',
+                  usage_count: 1,
+                  matched_examples: [row.rawDescription],
+                  last_seen_at: new Date().toISOString()
+                });
+                learnedCount++;
+              } else {
+                console.error('Failed to insert bill import rule:', ruleErr);
+              }
               
-              // Log to global learning (Phase 1) - EJ i demo-läge
-              if (!isDemoMode) {
-                const globalName = normalizeLearningString(row.rawDescription);
-                if (globalName) {
-                  await supabase.from('global_learning_votes').upsert({
-                    household_id: householdId,
-                    normalized_name: globalName,
-                    transaction_direction: 'OUT',
-                    category: 'BILL',
-                    source: 'BANK_IMPORT',
-                    normalization_version: 1,
-                    is_active: true,
-                    updated_at: new Date().toISOString()
-                  }, {
-                    onConflict: 'household_id, normalized_name, transaction_direction, category'
-                  });
-                }
+              const globalName = normalizeLearningString(row.rawDescription);
+              if (globalName) {
+                const { error: voteErr } = await supabase.from('global_learning_votes').upsert({
+                  household_id: householdId,
+                  normalized_name: globalName,
+                  transaction_direction: 'OUT',
+                  category: 'BILL',
+                  source: 'BANK_IMPORT',
+                  normalization_version: 1,
+                  is_active: true,
+                  updated_at: new Date().toISOString()
+                }, {
+                  onConflict: 'household_id, normalized_name, transaction_direction, category'
+                });
+                if (voteErr) console.error('Failed to log global bill vote:', voteErr);
               }
             }
           }
         }
       }
     }
+
+    setHouseholdRules(workingRules);
     
     if (learnedCount > 0) {
       toast.success(`✅ Importerade ${addedCount} transaktioner!\n🧠 SmartEkonomi lärde sig ${learnedCount} mönster.`);
@@ -472,13 +566,15 @@ export default function ManageBills({ readOnly }: Props) {
   };
 
   const handleDemoImport = () => {
+    const defaultAccId = state.accounts.find(a => a.type === 'shared')?.id || state.accounts[0]?.id || null;
+    const defaultUserId = householdProfiles[0]?.id || user?.id || null;
     // 1 lön, 7 föreslagna, 15 övriga
     const demoIncomes = [
       {
         originalIndex: 0,
         date: '2026-05-25',
         rawDescription: 'LÖN FÖRETAG AB',
-        normalizedDescription: 'LÖN FÖRETAG AB',
+        normalizedDescription: 'LÖN FÖRETAG',
         amount: 23771,
         isIncoming: true,
         confidenceScore: 0.9,
@@ -488,8 +584,8 @@ export default function ManageBills({ readOnly }: Props) {
         selectedAccountId: null,
         isSuggestedBill: false,
         selectedAsBill: false,
-        suggestedUserId: null,
-        selectedUserId: null,
+        suggestedUserId: defaultUserId,
+        selectedUserId: defaultUserId,
         isSuggestedIncome: true,
         selectedAsIncome: true,
         isRecognized: true
@@ -506,8 +602,8 @@ export default function ManageBills({ readOnly }: Props) {
       confidenceScore: 0.8,
       matchLevel: 'needs_review' as const,
       matchedVia: 'SYSTEM-regel',
-      suggestedAccountId: null,
-      selectedAccountId: null,
+      suggestedAccountId: defaultAccId,
+      selectedAccountId: defaultAccId,
       isSuggestedBill: true,
       selectedAsBill: true,
       suggestedUserId: null,
@@ -564,10 +660,10 @@ export default function ManageBills({ readOnly }: Props) {
         const data = event.target?.result;
         const workbook = xlsx.read(data, { type: 'array' });
         
-        let json: any[][] = [];
+        let json: (string | number | boolean | null)[][] = [];
         for (const sheetName of workbook.SheetNames) {
           const sheet = workbook.Sheets[sheetName];
-          const sheetJson = xlsx.utils.sheet_to_json(sheet, { header: 1 }) as any[][];
+          const sheetJson = xlsx.utils.sheet_to_json(sheet, { header: 1 }) as (string | number | boolean | null)[][];
           
           let hasKategori = false;
           for (let i = 0; i < Math.min(15, sheetJson.length); i++) {
@@ -584,7 +680,7 @@ export default function ManageBills({ readOnly }: Props) {
 
         // Om ingen flik hade 'Kategori', ta första fliken som fallback
         if (json.length === 0 && workbook.SheetNames.length > 0) {
-          json = xlsx.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { header: 1 }) as any[][];
+          json = xlsx.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { header: 1 }) as (string | number | boolean | null)[][];
         }
         
         if (json.length < 2) {
@@ -667,34 +763,29 @@ export default function ManageBills({ readOnly }: Props) {
 
         let addedCount = 0;
         let currentCategory = "";
-        const newAccountsCache: Record<string, any> = {};
+        const newAccountsCache: Record<string, Account> = {};
 
         for (let i = headerRowIdx + 1; i < json.length; i++) {
           const row = json[i];
           if (!row || row.length === 0) continue;
 
-          let category = row[kategoriIdx];
+          const category = row[kategoriIdx];
           if (category && typeof category === 'string' && category.trim() !== '') {
             currentCategory = category.trim();
           }
 
           const rakning = row[rakningIdx];
-          if (!rakning || typeof rakning !== 'string' || rakning.trim() === '' || rakning.toLowerCase() === 'totalt' || rakning.toLowerCase() === 'andreas' || rakning.toLowerCase() === 'helena') {
+          if (!rakning || typeof rakning !== 'string' || rakning.trim() === '' || rakning.trim().toLowerCase() === 'totalt') {
             continue; // Skippa summeringar och tomma rader
           }
 
-          let amountStr = row[firstAmountIdx];
-          let amount = 0;
-          if (typeof amountStr === 'number') {
-            amount = amountStr;
-          } else if (typeof amountStr === 'string') {
-             amount = parseFloat(amountStr.replace(/[^0-9,-]+/g, '').replace(',', '.'));
-             if (isNaN(amount)) amount = 0;
-          }
+          const amountStr = row[firstAmountIdx];
+          const parsedAmt = parseBankAmount(amountStr);
+          const amount = Number.isFinite(parsedAmt) ? Math.abs(parsedAmt) : 0;
 
           // Kontrollera om kontot finns (både i state och nyss skapade under loopen)
           let account = state.accounts.find(a => a.name.toLowerCase() === currentCategory.toLowerCase()) || 
-                        Object.values(newAccountsCache).find((a: any) => a.name.toLowerCase() === currentCategory.toLowerCase());
+                        Object.values(newAccountsCache).find((a: Account) => a.name.toLowerCase() === currentCategory.toLowerCase());
                         
           if (!account) {
             // Avgör typ: Innehåller "konto" -> oftast person eller gemensamt. Vi kan defaulta till 'shared'.
@@ -738,13 +829,13 @@ export default function ManageBills({ readOnly }: Props) {
         <div className="settings-tabs-desktop" style={{ display: 'flex', gap: '0.5rem', borderBottom: '1px solid var(--border-color)', marginBottom: '1.5rem', paddingBottom: '0.5rem' }}>
           <button 
             onClick={() => setActiveTab('bills')}
-            style={{ background: activeTab === 'bills' ? 'rgba(99,102,241,0.15)' : 'transparent', border: activeTab === 'bills' ? '1px solid rgba(99,102,241,0.4)' : '1px solid transparent', borderRadius: '8px', color: activeTab === 'bills' ? 'var(--accent-color)' : 'var(--text-secondary)', fontWeight: activeTab === 'bills' ? 'bold' : 'normal', fontSize: '0.9rem', cursor: 'pointer', whiteSpace: 'nowrap', padding: '0.4rem 0.8rem', flexShrink: 0 }}
+            style={{ background: effectiveTab === 'bills' ? 'rgba(99,102,241,0.15)' : 'transparent', border: effectiveTab === 'bills' ? '1px solid rgba(99,102,241,0.4)' : '1px solid transparent', borderRadius: '8px', color: effectiveTab === 'bills' ? 'var(--accent-color)' : 'var(--text-secondary)', fontWeight: effectiveTab === 'bills' ? 'bold' : 'normal', fontSize: '0.9rem', cursor: 'pointer', whiteSpace: 'nowrap', padding: '0.4rem 0.8rem', flexShrink: 0 }}
           >
             📋 Räkningar
           </button>
           <button 
             onClick={() => setActiveTab('locks')}
-            style={{ background: activeTab === 'locks' ? 'rgba(99,102,241,0.15)' : 'transparent', border: activeTab === 'locks' ? '1px solid rgba(99,102,241,0.4)' : '1px solid transparent', borderRadius: '8px', color: activeTab === 'locks' ? 'var(--accent-color)' : 'var(--text-secondary)', fontWeight: activeTab === 'locks' ? 'bold' : 'normal', fontSize: '0.9rem', cursor: 'pointer', whiteSpace: 'nowrap', padding: '0.4rem 0.8rem', flexShrink: 0 }}
+            style={{ background: effectiveTab === 'locks' ? 'rgba(99,102,241,0.15)' : 'transparent', border: effectiveTab === 'locks' ? '1px solid rgba(99,102,241,0.4)' : '1px solid transparent', borderRadius: '8px', color: effectiveTab === 'locks' ? 'var(--accent-color)' : 'var(--text-secondary)', fontWeight: effectiveTab === 'locks' ? 'bold' : 'normal', fontSize: '0.9rem', cursor: 'pointer', whiteSpace: 'nowrap', padding: '0.4rem 0.8rem', flexShrink: 0 }}
           >
             🔓 Lås upp
           </button>
@@ -752,13 +843,13 @@ export default function ManageBills({ readOnly }: Props) {
             <>
               <button 
                 onClick={() => setActiveTab('accounts')}
-                style={{ background: activeTab === 'accounts' ? 'rgba(99,102,241,0.15)' : 'transparent', border: activeTab === 'accounts' ? '1px solid rgba(99,102,241,0.4)' : '1px solid transparent', borderRadius: '8px', color: activeTab === 'accounts' ? 'var(--accent-color)' : 'var(--text-secondary)', fontWeight: activeTab === 'accounts' ? 'bold' : 'normal', fontSize: '0.9rem', cursor: 'pointer', whiteSpace: 'nowrap', padding: '0.4rem 0.8rem', flexShrink: 0 }}
+                style={{ background: effectiveTab === 'accounts' ? 'rgba(99,102,241,0.15)' : 'transparent', border: effectiveTab === 'accounts' ? '1px solid rgba(99,102,241,0.4)' : '1px solid transparent', borderRadius: '8px', color: effectiveTab === 'accounts' ? 'var(--accent-color)' : 'var(--text-secondary)', fontWeight: effectiveTab === 'accounts' ? 'bold' : 'normal', fontSize: '0.9rem', cursor: 'pointer', whiteSpace: 'nowrap', padding: '0.4rem 0.8rem', flexShrink: 0 }}
               >
                 🏦 Konton
               </button>
               <button 
                 onClick={() => setActiveTab('general')}
-                style={{ background: activeTab === 'general' ? 'rgba(99,102,241,0.15)' : 'transparent', border: activeTab === 'general' ? '1px solid rgba(99,102,241,0.4)' : '1px solid transparent', borderRadius: '8px', color: activeTab === 'general' ? 'var(--accent-color)' : 'var(--text-secondary)', fontWeight: activeTab === 'general' ? 'bold' : 'normal', fontSize: '0.9rem', cursor: 'pointer', whiteSpace: 'nowrap', padding: '0.4rem 0.8rem', flexShrink: 0 }}
+                style={{ background: effectiveTab === 'general' ? 'rgba(99,102,241,0.15)' : 'transparent', border: effectiveTab === 'general' ? '1px solid rgba(99,102,241,0.4)' : '1px solid transparent', borderRadius: '8px', color: effectiveTab === 'general' ? 'var(--accent-color)' : 'var(--text-secondary)', fontWeight: effectiveTab === 'general' ? 'bold' : 'normal', fontSize: '0.9rem', cursor: 'pointer', whiteSpace: 'nowrap', padding: '0.4rem 0.8rem', flexShrink: 0 }}
               >
                 ⚙️ Allmänt
               </button>
@@ -766,14 +857,14 @@ export default function ManageBills({ readOnly }: Props) {
           )}
           <button 
             onClick={() => setActiveTab('salary')}
-            style={{ background: activeTab === 'salary' ? 'rgba(99,102,241,0.15)' : 'transparent', border: activeTab === 'salary' ? '1px solid rgba(99,102,241,0.4)' : '1px solid transparent', borderRadius: '8px', color: activeTab === 'salary' ? 'var(--accent-color)' : 'var(--text-secondary)', fontWeight: activeTab === 'salary' ? 'bold' : 'normal', fontSize: '0.9rem', cursor: 'pointer', whiteSpace: 'nowrap', padding: '0.4rem 0.8rem', flexShrink: 0 }}
+            style={{ background: effectiveTab === 'salary' ? 'rgba(99,102,241,0.15)' : 'transparent', border: effectiveTab === 'salary' ? '1px solid rgba(99,102,241,0.4)' : '1px solid transparent', borderRadius: '8px', color: effectiveTab === 'salary' ? 'var(--accent-color)' : 'var(--text-secondary)', fontWeight: effectiveTab === 'salary' ? 'bold' : 'normal', fontSize: '0.9rem', cursor: 'pointer', whiteSpace: 'nowrap', padding: '0.4rem 0.8rem', flexShrink: 0 }}
           >
             💰 Inkomster
           </button>
         </div>
         <div className="settings-tabs-mobile" style={{ marginBottom: '1.5rem' }}>
           <select 
-            value={activeTab} 
+            value={effectiveTab} 
             onChange={(e) => setActiveTab(e.target.value as 'bills' | 'accounts' | 'locks' | 'general' | 'salary')}
             style={{ width: '100%', padding: '0.8rem', fontSize: '1.05rem', background: 'rgba(0,0,0,0.4)', color: 'var(--text-primary)', border: '1px solid var(--accent-color)', borderRadius: '8px', cursor: 'pointer', appearance: 'auto' }}
           >
@@ -786,7 +877,7 @@ export default function ManageBills({ readOnly }: Props) {
         </div>
       </div>
 
-      {activeTab === 'salary' && (
+      {effectiveTab === 'salary' && (
         <div>
           <h3 className="card-title">Mina Inkomster</h3>
           <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', marginBottom: '1.5rem', fontWeight: 'bold' }}>OBS: Alla belopp anges EFTER SKATT (netto).</p>
@@ -815,16 +906,18 @@ export default function ManageBills({ readOnly }: Props) {
                     style={{ flex: 1 }}
                   />
                   <button 
-                    onClick={() => {
+                    onClick={async () => {
                        if (readOnly) { setShowPaywall(true); return; } if (!realUser) { openAuthModal(); return; }
                        const amt = parseFloat(fixedIncomeAmount);
                        if (fixedIncomeName.trim() && !isNaN(amt)) {
-                         saveIncome({ id: editingIncomeId || undefined, name: fixedIncomeName, amount: amt, type: 'fixed', includeInProportionalSplit: fixedIncludeProportional });
-                         toast.success('Fast inkomst sparad!');
-                         setFixedIncomeName('');
-                         setFixedIncomeAmount('');
-                         setFixedIncludeProportional(true);
-                         setEditingIncomeId(null);
+                         const ok = await saveIncome({ id: editingFixedIncomeId || undefined, name: fixedIncomeName, amount: amt, type: 'fixed', includeInProportionalSplit: fixedIncludeProportional });
+                         if (ok) {
+                           toast.success('Fast inkomst sparad!');
+                           setFixedIncomeName('');
+                           setFixedIncomeAmount('');
+                           setFixedIncludeProportional(true);
+                           setEditingFixedIncomeId(null);
+                         }
                        }
                     }}
                     className="btn-primary"
@@ -832,6 +925,19 @@ export default function ManageBills({ readOnly }: Props) {
                   >
                     Spara
                   </button>
+                  {editingFixedIncomeId && (
+                    <button
+                      onClick={() => {
+                        setEditingFixedIncomeId(null);
+                        setFixedIncomeName('');
+                        setFixedIncomeAmount('');
+                        setFixedIncludeProportional(true);
+                      }}
+                      style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', border: 'none', padding: '0.5rem 0.75rem', borderRadius: '6px', cursor: 'pointer' }}
+                    >
+                      Avbryt
+                    </button>
+                  )}
                 </div>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', color: 'var(--text-secondary)', cursor: 'pointer', marginTop: '0.25rem' }}>
                   <input type="checkbox" checked={fixedIncludeProportional} onChange={e => setFixedIncludeProportional(e.target.checked)} />
@@ -853,7 +959,7 @@ export default function ManageBills({ readOnly }: Props) {
                           setFixedIncomeName(inc.name);
                           setFixedIncomeAmount(inc.amount.toString());
                           setFixedIncludeProportional(inc.includeInProportionalSplit !== false);
-                          setEditingIncomeId(inc.id);
+                          setEditingFixedIncomeId(inc.id);
                         }}
                         style={{ background: 'rgba(59, 130, 246, 0.2)', color: '#3b82f6', border: 'none', padding: '0.3rem 0.6rem', borderRadius: '4px', cursor: 'pointer' }}
                       >
@@ -864,6 +970,11 @@ export default function ManageBills({ readOnly }: Props) {
                           if (readOnly) { setShowPaywall(true); return; } if (!realUser) { openAuthModal(); return; }
                           if (confirm('Är du säker på att du vill ta bort inkomsten?')) {
                             await removeIncome(inc.id);
+                            if (editingFixedIncomeId === inc.id) {
+                              setEditingFixedIncomeId(null);
+                              setFixedIncomeName('');
+                              setFixedIncomeAmount('');
+                            }
                             toast.success('Inkomst borttagen');
                           }
                         }}
@@ -906,17 +1017,19 @@ export default function ManageBills({ readOnly }: Props) {
                     style={{ flex: 1, minWidth: '100px' }}
                   />
                   <button 
-                    onClick={() => {
+                    onClick={async () => {
                        if (readOnly) { setShowPaywall(true); return; } if (!realUser) { openAuthModal(); return; }
                        const amt = parseFloat(variableIncomeAmount);
                        if (variableIncomeName.trim() && variableIncomeDate && !isNaN(amt)) {
-                         saveIncome({ id: editingIncomeId || undefined, name: variableIncomeName, amount: amt, type: 'variable', payDate: variableIncomeDate, includeInProportionalSplit: variableIncludeProportional });
-                         toast.success('Rörlig inkomst sparad!');
-                         setVariableIncomeName('');
-                         setVariableIncomeAmount('');
-                         setVariableIncomeDate('');
-                         setVariableIncludeProportional(true);
-                         setEditingIncomeId(null);
+                         const ok = await saveIncome({ id: editingVariableIncomeId || undefined, name: variableIncomeName, amount: amt, type: 'variable', payDate: variableIncomeDate, includeInProportionalSplit: variableIncludeProportional });
+                         if (ok) {
+                           toast.success('Rörlig inkomst sparad!');
+                           setVariableIncomeName('');
+                           setVariableIncomeAmount('');
+                           setVariableIncomeDate('');
+                           setVariableIncludeProportional(true);
+                           setEditingVariableIncomeId(null);
+                         }
                        }
                     }}
                     className="btn-primary"
@@ -924,6 +1037,20 @@ export default function ManageBills({ readOnly }: Props) {
                   >
                     Spara
                   </button>
+                  {editingVariableIncomeId && (
+                    <button
+                      onClick={() => {
+                        setEditingVariableIncomeId(null);
+                        setVariableIncomeName('');
+                        setVariableIncomeAmount('');
+                        setVariableIncomeDate('');
+                        setVariableIncludeProportional(true);
+                      }}
+                      style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', border: 'none', padding: '0.5rem 0.75rem', borderRadius: '6px', cursor: 'pointer' }}
+                    >
+                      Avbryt
+                    </button>
+                  )}
                 </div>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', color: 'var(--text-secondary)', cursor: 'pointer', marginTop: '0.25rem' }}>
                   <input type="checkbox" checked={variableIncludeProportional} onChange={e => setVariableIncludeProportional(e.target.checked)} />
@@ -951,7 +1078,7 @@ export default function ManageBills({ readOnly }: Props) {
                              setVariableIncomeDate(inc.payDate!);
                              setVariableIncomeAmount(inc.amount.toString());
                              setVariableIncludeProportional(inc.includeInProportionalSplit !== false);
-                             setEditingIncomeId(inc.id);
+                             setEditingVariableIncomeId(inc.id);
                            }}
                            style={{ background: 'rgba(59, 130, 246, 0.2)', color: '#3b82f6', border: 'none', padding: '0.3rem 0.6rem', borderRadius: '4px', cursor: 'pointer' }}
                          >
@@ -962,6 +1089,12 @@ export default function ManageBills({ readOnly }: Props) {
                              if (readOnly) { setShowPaywall(true); return; } if (!realUser) { openAuthModal(); return; }
                              if (confirm('Är du säker på att du vill ta bort inkomsten?')) {
                                await removeIncome(inc.id);
+                               if (editingVariableIncomeId === inc.id) {
+                                 setEditingVariableIncomeId(null);
+                                 setVariableIncomeName('');
+                                 setVariableIncomeDate('');
+                                 setVariableIncomeAmount('');
+                               }
                                toast.success('Inkomst borttagen');
                              }
                            }}
@@ -979,7 +1112,7 @@ export default function ManageBills({ readOnly }: Props) {
         </div>
       )}
 
-      {activeTab === 'general' && (
+      {effectiveTab === 'general' && role === 'owner' && (
         <div>
           <h3 className="card-title">Allmänna inställningar</h3>
           <div style={{ background: 'rgba(0,0,0,0.2)', padding: '1.5rem', borderRadius: '8px', border: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
@@ -1063,7 +1196,7 @@ export default function ManageBills({ readOnly }: Props) {
         </div>
       )}
 
-      {activeTab === 'accounts' && (
+      {effectiveTab === 'accounts' && role === 'owner' && (
         <div>
           <h3 className="card-title">Lägg till nytt konto</h3>
           <div style={{ display: 'grid', gap: '1rem', background: 'rgba(0,0,0,0.2)', padding: '1.5rem', borderRadius: '8px', marginBottom: '2rem' }}>
@@ -1175,7 +1308,7 @@ export default function ManageBills({ readOnly }: Props) {
         </div>
       )}
 
-      {activeTab === 'locks' && (
+      {effectiveTab === 'locks' && (
         <div>
           <h3 className="card-title">Lås upp stängda månader/konton</h3>
           <p style={{ color: 'var(--text-secondary)', marginBottom: '2rem' }}>
@@ -1281,7 +1414,7 @@ export default function ManageBills({ readOnly }: Props) {
         </div>
       )}
 
-      {activeTab === 'bills' && (
+      {effectiveTab === 'bills' && (
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <h3 className="card-title" style={{ margin: 0 }}>{editingBillId ? 'Ändra Räkning' : 'Lägg till ny räkning'}</h3>
@@ -1297,7 +1430,7 @@ export default function ManageBills({ readOnly }: Props) {
                 {!isDemoMode && (
                   <label style={{ cursor: 'pointer', background: 'rgba(16, 185, 129, 0.2)', color: '#10b981', border: '1px solid #10b981', padding: '0.4rem 0.8rem', borderRadius: '4px', fontSize: '0.9rem', fontWeight: 'bold' }}>
                       📥 Importera Bankfil / Excel
-                      <input type="file" accept=".xlsx, .xls, .xlsm" onChange={handleImportExcel} style={{ display: 'none' }} />
+                      <input type="file" accept=".csv, .xlsx, .xls, .xlsm" onChange={handleImportExcel} style={{ display: 'none' }} />
                   </label>
                 )}
             </div>
@@ -1366,7 +1499,7 @@ export default function ManageBills({ readOnly }: Props) {
               <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', marginTop: '0.5rem' }}>
                 <div>
                   <label style={{ display: 'block', color: 'var(--text-secondary)', fontSize: '0.9rem', fontWeight: 'bold', marginBottom: '0.25rem' }}>Betalas från konto</label>
-                  <select value={newBillAccount} onChange={e => setNewBillAccount(e.target.value)} style={{ width: '100%', marginBottom: 0 }}>
+                  <select value={effectiveBillAccount} onChange={e => setNewBillAccount(e.target.value)} style={{ width: '100%', marginBottom: 0 }}>
                     <option value="" disabled>-- Välj vilket konto räkningen dras ifrån --</option>
                     {[...state.accounts].sort((a, b) => a.name.localeCompare(b.name, 'sv')).map(acc => (
                       <option key={acc.id} value={acc.id}>{acc.name}</option>
@@ -1451,7 +1584,7 @@ export default function ManageBills({ readOnly }: Props) {
                  <label style={{ display: 'block', color: 'var(--text-primary)', fontWeight: 'bold', marginBottom: '0.5rem' }}>Börjar gälla från och med</label>
                  <select 
                    value={startMonthOption}
-                   onChange={e => setStartMonthOption(e.target.value as any)}
+                   onChange={e => setStartMonthOption(e.target.value as 'always' | 'current' | 'next' | 'custom')}
                    style={{ width: '100%', marginBottom: startMonthOption === 'custom' ? '0.5rem' : 0 }}
                  >
                    <option value="always">Alltid / Historiskt</option>
@@ -1466,7 +1599,7 @@ export default function ManageBills({ readOnly }: Props) {
                  <label style={{ display: 'block', color: 'var(--text-primary)', fontWeight: 'bold', marginTop: '1rem', marginBottom: '0.5rem' }}>Slutar gälla efter (Stoppas)</label>
                  <select 
                    value={endMonthOption}
-                   onChange={e => setEndMonthOption(e.target.value as any)}
+                   onChange={e => setEndMonthOption(e.target.value as 'never' | 'current' | 'next' | 'custom')}
                    style={{ width: '100%', marginBottom: endMonthOption === 'custom' ? '0.5rem' : 0 }}
                  >
                    <option value="never">Tillsvidare (Löpande)</option>
@@ -1652,9 +1785,13 @@ export default function ManageBills({ readOnly }: Props) {
             {state.bills.filter(b => !b.isArchived).sort((a, b) => a.name.localeCompare(b.name, 'sv')).map(bill => {
               const account = state.accounts.find(a => a.id === bill.accountId);
               let splitText = 'Delas lika';
-              if (bill.splitType !== 'equal') {
-                 const p = state.accounts.find(a => a.id === bill.splitType);
-                 if (p) splitText = `${p.name} betalar 100%`;
+              if (bill.splitType === 'proportional') {
+                splitText = 'Proportionerligt (inkomst)';
+              } else if (bill.splitType === 'custom') {
+                splitText = 'Anpassad fördelning (%)';
+              } else if (bill.splitType !== 'equal') {
+                const p = state.accounts.find(a => a.id === bill.splitType);
+                if (p) splitText = `${p.name} betalar 100%`;
               }
               let intervalText = 'Varje månad';
               if (bill.interval === 'odd') intervalText = 'Udda månader';
@@ -1662,7 +1799,7 @@ export default function ManageBills({ readOnly }: Props) {
               if (bill.interval === 'custom') {
                 const monthNamesShort = ['Jan', 'Feb', 'Mar', 'Apr', 'Maj', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dec'];
                 intervalText = bill.customMonths && bill.customMonths.length > 0 
-                  ? `Specifika månader: ${bill.customMonths.sort((a,b)=>a-b).map(m => monthNamesShort[m-1]).join(', ')}`
+                  ? `Specifika månader: ${[...bill.customMonths].sort((a,b)=>a-b).map(m => monthNamesShort[m-1]).join(', ')}`
                   : 'Specifika månader (Inga valda)';
               }
               
@@ -1674,7 +1811,7 @@ export default function ManageBills({ readOnly }: Props) {
                     </div>
                     <div className="bill-meta">{account?.name} • {splitText} • {intervalText}</div>
                   </div>
-                  <div style={{ display: 'flex', gap: '0.5rem' }}>
+                  <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
                     {role === 'owner' && (
                       <>
                         <button 
@@ -1682,6 +1819,12 @@ export default function ManageBills({ readOnly }: Props) {
                           style={{ background: 'rgba(59, 130, 246, 0.2)', color: '#3b82f6', border: 'none', padding: '0.4rem 0.8rem', borderRadius: '4px', cursor: 'pointer' }}
                         >
                           Ändra
+                        </button>
+                        <button 
+                          onClick={() => { setStopMonthOption('current'); setStopCustomMonth(''); setBillToStop({ id: bill.id, type: 'shared', name: bill.name }); }}
+                          style={{ background: 'rgba(245, 158, 11, 0.2)', color: '#f59e0b', border: 'none', padding: '0.4rem 0.8rem', borderRadius: '4px', cursor: 'pointer' }}
+                        >
+                          ⏹ Stoppa
                         </button>
                         <button 
                           onClick={() => setBillToDelete({ id: bill.id, type: 'shared' })}
@@ -1708,7 +1851,7 @@ export default function ManageBills({ readOnly }: Props) {
                   if (bill.interval === 'custom') {
                     const monthNamesShort = ['Jan', 'Feb', 'Mar', 'Apr', 'Maj', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dec'];
                     intervalText = bill.customMonths && bill.customMonths.length > 0 
-                      ? `Specifika månader: ${bill.customMonths.sort((a,b)=>a-b).map(m => monthNamesShort[m-1]).join(', ')}`
+                      ? `Specifika månader: ${[...bill.customMonths].sort((a,b)=>a-b).map(m => monthNamesShort[m-1]).join(', ')}`
                       : 'Specifika månader (Inga valda)';
                   }
 
@@ -1720,12 +1863,18 @@ export default function ManageBills({ readOnly }: Props) {
                         </div>
                         <div className="bill-meta">Privat • {intervalText}</div>
                       </div>
-                      <div style={{ display: 'flex', gap: '0.5rem' }}>
+                      <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
                         <button 
                           onClick={() => handleEditPrivateBill(bill)}
                           style={{ background: 'rgba(59, 130, 246, 0.2)', color: '#3b82f6', border: 'none', padding: '0.4rem 0.8rem', borderRadius: '4px', cursor: 'pointer' }}
                         >
                           Ändra
+                        </button>
+                        <button 
+                          onClick={() => { setStopMonthOption('current'); setStopCustomMonth(''); setBillToStop({ id: bill.id, type: 'private', name: bill.name }); }}
+                          style={{ background: 'rgba(245, 158, 11, 0.2)', color: '#f59e0b', border: 'none', padding: '0.4rem 0.8rem', borderRadius: '4px', cursor: 'pointer' }}
+                        >
+                          ⏹ Stoppa
                         </button>
                         <button 
                           onClick={() => setBillToDelete({ id: bill.id, type: 'private' })}
@@ -1757,7 +1906,7 @@ export default function ManageBills({ readOnly }: Props) {
             
             <select 
               value={stopMonthOption}
-              onChange={e => setStopMonthOption(e.target.value as any)}
+              onChange={e => setStopMonthOption(e.target.value as 'current' | 'next' | 'custom')}
               style={{ width: '100%', marginBottom: stopMonthOption === 'custom' ? '0.5rem' : '1.5rem', padding: '0.8rem', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'rgba(0,0,0,0.5)', color: '#fff', fontSize: '1rem' }}
             >
               <option value="current">Från och med nuvarande månad</option>
@@ -1819,12 +1968,29 @@ export default function ManageBills({ readOnly }: Props) {
             <p style={{ color: 'var(--text-secondary)', margin: '0 0 1.5rem 0', lineHeight: '1.5' }}>
               VARNING: Om du raderar denna räkning försvinner även all gammal historik och statistik för den! Använd bara 'Ta bort' om räkningen lades till av misstag. Vill du istället sluta betala den men behålla all gammal historik? Klicka då på 'Stoppa' istället!
             </p>
-            <div style={{ display: 'flex', gap: '1rem' }}>
+            <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
               <button 
                 onClick={() => setBillToDelete(null)}
                 style={{ flex: 1, background: 'rgba(255,255,255,0.1)', color: '#fff', border: 'none', padding: '0.75rem', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold' }}
               >
                 Avbryt
+              </button>
+              <button 
+                onClick={() => {
+                  const target = billToDelete.type === 'shared'
+                    ? state.bills.find(b => b.id === billToDelete.id)
+                    : (state.privateBills || []).find(b => b.id === billToDelete.id);
+                  const type = billToDelete.type;
+                  setBillToDelete(null);
+                  if (target) {
+                    setStopMonthOption('current');
+                    setStopCustomMonth('');
+                    setBillToStop({ id: target.id, type, name: target.name });
+                  }
+                }}
+                style={{ flex: 1, background: '#f59e0b', color: '#fff', border: 'none', padding: '0.75rem', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold' }}
+              >
+                ⏹ Stoppa istället
               </button>
               <button 
                 onClick={handleConfirmDelete}
@@ -1845,6 +2011,7 @@ export default function ManageBills({ readOnly }: Props) {
           profiles={householdProfiles}
           onConfirm={handleConfirmBankImport}
           onCancel={() => setShowBankModal(false)}
+          isPrivateMode={newBillScope === 'private'}
         />
       )}
     </div>

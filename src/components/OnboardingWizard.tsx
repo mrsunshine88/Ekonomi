@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import Confetti from 'react-confetti';
 import { useStore } from '../store';
 
@@ -25,18 +25,22 @@ function CountUp({ end, duration = 2 }: { end: number, duration?: number }) {
 
   useEffect(() => {
     let startTimestamp: number | null = null;
+    let rafId = 0;
     const step = (timestamp: number) => {
       if (!startTimestamp) startTimestamp = timestamp;
       const progress = Math.min((timestamp - startTimestamp) / (duration * 1000), 1);
       const easeProgress = progress === 1 ? 1 : 1 - Math.pow(2, -10 * progress);
       setCount(Math.floor(easeProgress * end));
       if (progress < 1) {
-        window.requestAnimationFrame(step);
+        rafId = window.requestAnimationFrame(step);
       } else {
         setCount(end);
       }
     };
-    window.requestAnimationFrame(step);
+    rafId = window.requestAnimationFrame(step);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
   }, [end, duration]);
 
   return <>{count}</>;
@@ -48,7 +52,9 @@ export default function OnboardingWizard() {
   const [amounts, setAmounts] = useState<Record<string, string>>({});
   const [showConfetti, setShowConfetti] = useState(false);
   const [isCalculating, setIsCalculating] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
   const [windowDimensions, setWindowDimensions] = useState({ width: window.innerWidth, height: window.innerHeight });
+  const calcTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const householdId = useStore(s => s.householdId);
   const accounts = useStore(s => s.state.accounts);
@@ -57,7 +63,10 @@ export default function OnboardingWizard() {
   useEffect(() => {
     const handleResize = () => setWindowDimensions({ width: window.innerWidth, height: window.innerHeight });
     window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      if (calcTimerRef.current) clearTimeout(calcTimerRef.current);
+    };
   }, []);
 
   const toggleOption = (opt: Option) => {
@@ -79,35 +88,48 @@ export default function OnboardingWizard() {
   const totalAmount = billsToFill.reduce((sum, opt) => sum + (Number(amounts[opt.name]) || 0), 0);
 
   const handleNextStep2 = async () => {
-    setIsCalculating(true);
-    
-    // Artificiell fördröjning för att bygga förväntan
-    setTimeout(async () => {
-      const sharedAccount = accounts.find(a => a.type === 'shared') || accounts[0];
-      const targetAccountId = sharedAccount?.id || crypto.randomUUID();
+    setErrorMsg('');
+    const sharedAccount = accounts.find(a => a.type === 'shared') || accounts[0];
+    if (!sharedAccount?.id) {
+      setErrorMsg('Inget giltigt konto hittades i hushållet. Skapa ett konto först och försök igen.');
+      return;
+    }
 
-      // Save to database
+    setIsCalculating(true);
+
+    // Artificiell fördröjning för att bygga förväntan
+    calcTimerRef.current = setTimeout(async () => {
+      const targetAccountId = sharedAccount.id;
+
+      // Save to database with valid splitType 'equal' (SE-035)
       const paymentsToCreate = selectedOptions.map(opt => ({
         name: opt.name,
         accountId: targetAccountId,
         defaultAmount: Number(amounts[opt.name]) || 0,
         interval: 'all' as const,
         warnIfZero: true,
-        splitType: 'split' as const,
+        splitType: 'equal' as const,
         isLoan: false
       }));
-      
-      await createOnboardingPayments(paymentsToCreate);
-        
+
+      const ok = await createOnboardingPayments(paymentsToCreate);
       setIsCalculating(false);
+      if (!ok) {
+        setErrorMsg('Kunde inte spara dina räkningar. Kontrollera din anslutning och försök igen.');
+        return;
+      }
       setShowConfetti(true);
       setStep(3);
     }, 2000);
   };
 
-  const copyInvite = () => {
-    navigator.clipboard.writeText(`Gå med i mitt hushåll på SmartEkonomi!\nKlistra in denna kod under Mina Sidor: ${householdId}`);
-    alert('Kopierat! Klistra in och skicka till din partner.');
+  const copyInvite = async () => {
+    try {
+      await navigator.clipboard.writeText(`Gå med i mitt hushåll på SmartEkonomi!\nKlistra in denna kod under Mina Sidor: ${householdId}`);
+      alert('Kopierat! Klistra in och skicka till din partner.');
+    } catch {
+      alert(`Kopiera koden manuellt: ${householdId}`);
+    }
   };
 
   const finish = () => {
@@ -216,6 +238,11 @@ export default function OnboardingWizard() {
                 </div>
               )}
             </div>
+            {errorMsg && (
+              <div style={{ color: '#f43f5e', marginBottom: '1rem', textAlign: 'center', fontSize: '0.9rem' }}>
+                {errorMsg}
+              </div>
+            )}
             {!isCalculating && (
               <button 
                 className="btn btn-primary" 
