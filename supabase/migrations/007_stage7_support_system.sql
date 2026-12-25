@@ -12,12 +12,37 @@ BEGIN;
 -- ----------------------------------------------------------------------------
 ALTER TABLE public.chat_sessions
   ADD COLUMN IF NOT EXISTS customer_email TEXT,
-  ADD COLUMN IF NOT EXISTS last_push_notified_agent UUID,
-  ADD COLUMN IF NOT EXISTS last_push_notified_at TIMESTAMPTZ;
+  ADD COLUMN IF NOT EXISTS assignment_version BIGINT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS last_push_notified_version BIGINT NOT NULL DEFAULT 0;
 
 -- SE-110: Ta bort föråldrad oautentiserad pg_net push-trigger från live-schemat
 DROP TRIGGER IF EXISTS on_ticket_assigned_send_push ON public.chat_sessions;
 DROP FUNCTION IF EXISTS public.trigger_push_on_assignment();
+
+-- SE-110: Monoton tilldelningsräknare som enbart ökar vid ny/ändrad tilldelning (aldrig vid on_new_chat_message)
+CREATE OR REPLACE FUNCTION public.bump_chat_assignment_version()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+  IF NEW.status = 'assigned'
+     AND NEW.assigned_to IS NOT NULL
+     AND (OLD.status IS DISTINCT FROM 'assigned' OR OLD.assigned_to IS DISTINCT FROM NEW.assigned_to) THEN
+    NEW.assignment_version := COALESCE(OLD.assignment_version, 0) + 1;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.bump_chat_assignment_version() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS on_chat_assignment_version ON public.chat_sessions;
+CREATE TRIGGER on_chat_assignment_version
+  BEFORE UPDATE ON public.chat_sessions
+  FOR EACH ROW
+  EXECUTE FUNCTION public.bump_chat_assignment_version();
 
 ALTER TABLE public.profiles
   ADD COLUMN IF NOT EXISTS first_name TEXT,
@@ -795,14 +820,13 @@ BEGIN
     RETURN FALSE;
   END IF;
 
-  IF v_session.last_push_notified_agent IS NOT DISTINCT FROM v_session.assigned_to
-     AND v_session.last_push_notified_at IS NOT DISTINCT FROM v_session.updated_at THEN
+  IF COALESCE(v_session.assignment_version, 0) <= 0
+     OR COALESCE(v_session.last_push_notified_version, 0) >= v_session.assignment_version THEN
     RETURN FALSE;
   END IF;
 
   UPDATE public.chat_sessions
-  SET last_push_notified_agent = v_session.assigned_to,
-      last_push_notified_at = v_session.updated_at
+  SET last_push_notified_version = v_session.assignment_version
   WHERE id = p_session_id;
 
   RETURN TRUE;

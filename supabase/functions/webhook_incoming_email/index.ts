@@ -65,7 +65,7 @@ serve(async (req) => {
     // pushnotis om mejlet direkt tilldelades en ledig agent (även om agentens flik är stängd)
     const cronSecret = (Deno.env.get('CRON_SECRET') ?? '').trim()
     if (data.status === 'assigned' && data.assigned_to && cronSecret.length > 0) {
-      const appUrl = (Deno.env.get('APP_URL') ?? 'https://smartekonomi.nu').replace(/\/+$/, '')
+      const appUrl = (Deno.env.get('APP_URL') ?? 'https://www.smartekonomi.nu').replace(/\/+$/, '')
       try {
         await fetch(`${appUrl}/api/send-push`, {
           method: 'POST',

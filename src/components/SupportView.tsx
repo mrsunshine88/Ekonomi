@@ -438,16 +438,38 @@ export default function SupportView() {
     setStatusUpdatedAt(new Date().toISOString());
   };
 
+  const triggerReassignmentPush = (sessionId: string, keepalive = false) => {
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (!session?.access_token) return;
+      fetch('/api/send-push', {
+        method: 'POST',
+        keepalive,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
+          action: 'assigned',
+          session_id: sessionId,
+        }),
+      }).catch((err) => console.error('Kunde inte trigga omtilldelnings-push:', err));
+    }).catch(() => {});
+  };
+
   // Koppla från (SE-074: atomär unclaim med next_agent_status='offline' så ärendet aldrig studsar tillbaka)
   const handleDisconnect = async () => {
     startCooldown(0);
-    if (activeSession) {
+    const releasedSessionId = activeSession?.id ?? null;
+    if (releasedSessionId) {
       const { error } = await supabase.rpc('unclaim_chat_session', {
-        target_session_id: activeSession.id,
+        target_session_id: releasedSessionId,
         next_agent_status: 'offline',
       });
       if (error) {
         console.error("Fel vid unclaim:", error);
+      } else {
+        // SE-110: Avisera ny tilldelad agent via Web Push (även med stängd flik); servern deduplicerar atomärt
+        triggerReassignmentPush(releasedSessionId, true);
       }
     }
     await supabase.rpc('agent_disconnect');
@@ -509,7 +531,7 @@ export default function SupportView() {
               await supabase
                 .from('admin_push_subscriptions')
                 .delete()
-                .eq('admin_email', user.email)
+                .eq('admin_email', user.email.trim().toLowerCase())
                 .filter('subscription->>endpoint', 'eq', endpoint);
             }
           }
@@ -537,7 +559,7 @@ export default function SupportView() {
             if (user?.email) {
               const subJson = typeof subscription.toJSON === 'function' ? subscription.toJSON() : subscription;
               const { error } = await supabase.from('admin_push_subscriptions').insert({
-                admin_email: user.email,
+                admin_email: user.email.trim().toLowerCase(),
                 subscription: subJson
               });
               // Ignorera bara 23505 (redan registrerad på exakt samma endpoint); alla andra fel avbryter!
@@ -673,8 +695,9 @@ export default function SupportView() {
     }
     startCooldown(0);
     if (activeSession && activeSession.status === 'assigned') {
+      const releasedSessionId = activeSession.id;
       const { error } = await supabase.rpc('unclaim_chat_session', {
-        target_session_id: activeSession.id,
+        target_session_id: releasedSessionId,
         next_agent_status: newStatus,
       });
       if (error) {
@@ -682,6 +705,8 @@ export default function SupportView() {
         alert("Kunde inte byta status: " + error.message);
         return;
       }
+      // SE-110: Avisera ny tilldelad agent via Web Push vid statusbyte/60s-timeout
+      triggerReassignmentPush(releasedSessionId, false);
       setActiveSession(null);
       updateAgentStatus(newStatus);
       setStatusUpdatedAt(new Date().toISOString());

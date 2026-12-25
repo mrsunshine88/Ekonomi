@@ -88,12 +88,28 @@ export default async function handler(req, res) {
       const claimedHhIds = (claimedRows || []).map((r) => r.household_id).filter(Boolean);
       if (claimedHhIds.length === 0) continue;
 
+      const releaseClaims = async (idsToRelease) => {
+        for (const hhId of idsToRelease) {
+          const { error: relErr } = await supabase.rpc('release_cron_reminder_dispatch', {
+            p_household_id: hhId,
+            p_target_month_id: targetMonthId,
+            p_dispatch_date: dispatchDate,
+          });
+          if (relErr) {
+            console.error('Failed to release cron claim:', relErr);
+          }
+        }
+      };
+
       const { data: profiles, error: profilesErr } = await supabase
         .from('profiles')
         .select('id, household_id')
         .in('household_id', claimedHhIds);
 
-      if (profilesErr) throw profilesErr;
+      if (profilesErr) {
+        await releaseClaims(claimedHhIds);
+        throw profilesErr;
+      }
       if (!profiles || profiles.length === 0) continue;
 
       const userToHousehold = new Map();
@@ -108,7 +124,10 @@ export default async function handler(req, res) {
         .select('id, user_id, subscription')
         .in('user_id', userIds);
 
-      if (subsErr) throw subsErr;
+      if (subsErr) {
+        await releaseClaims(claimedHhIds);
+        throw subsErr;
+      }
       if (!subs || subs.length === 0) continue;
 
       // Begränsad parallell push-leverans i batchar om 25 med per-hushåll-spårning för säker retry
@@ -147,17 +166,14 @@ export default async function handler(req, res) {
       }
 
       // Släpp reserveringen enbart för hushåll där ALLA utskick misslyckades med temporärt fel
+      const failedHhIds = [];
       for (const [hhId, stat] of hhStats.entries()) {
         if (stat.ok === 0 && stat.transientFail > 0) {
-          const { error: relErr } = await supabase.rpc('release_cron_reminder_dispatch', {
-            p_household_id: hhId,
-            p_target_month_id: targetMonthId,
-            p_dispatch_date: dispatchDate,
-          });
-          if (relErr) {
-            console.error('Failed to release cron claim:', relErr);
-          }
+          failedHhIds.push(hhId);
         }
+      }
+      if (failedHhIds.length > 0) {
+        await releaseClaims(failedHhIds);
       }
 
       if (deadLetterIds.length > 0) {

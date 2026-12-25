@@ -163,7 +163,10 @@ describe('Stage 7 SupportView & ChatBubble Behavioral Tests (SE-074..SE-083, SE-
     });
 
     // Re-render with assigned ticket and click Disconnect -> must call unclaim_chat_session with next_agent_status: 'offline'
+    // AND trigger reassignment push with keepalive: true so a newly assigned agent with closed tab gets notified (SE-110 Defekt 2)
     cleanup();
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) });
+    vi.stubGlobal('fetch', fetchMock);
     rpcMock.mockResolvedValue({ data: null, error: null });
     render(<SupportView />);
     await waitFor(() => {
@@ -176,6 +179,19 @@ describe('Stage 7 SupportView & ChatBubble Behavioral Tests (SE-074..SE-083, SE-
         target_session_id: 'sess-assigned-1',
         next_agent_status: 'offline',
       });
+    });
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/send-push',
+        expect.objectContaining({
+          method: 'POST',
+          keepalive: true,
+          headers: expect.objectContaining({
+            Authorization: 'Bearer agent-jwt-token',
+          }),
+          body: JSON.stringify({ action: 'assigned', session_id: 'sess-assigned-1' }),
+        })
+      );
     });
   });
 

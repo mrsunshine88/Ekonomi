@@ -736,6 +736,17 @@ export const PROD_SCHEMA_SQL = `
     AFTER UPDATE ON public.chat_sessions
     FOR EACH ROW EXECUTE FUNCTION public.trigger_push_on_assignment();
 
+  -- Live-trigger on_new_chat_message (uppdaterar chat_sessions.updated_at vid varje meddelande)
+  CREATE OR REPLACE FUNCTION public.update_chat_session_timestamp() RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+  BEGIN
+    UPDATE public.chat_sessions SET updated_at = now() WHERE id = NEW.session_id;
+    RETURN NEW;
+  END;
+  $$;
+  CREATE TRIGGER on_new_chat_message
+    AFTER INSERT ON public.chat_messages
+    FOR EACH ROW EXECUTE FUNCTION public.update_chat_session_timestamp();
+
   -- Actual live RLS policy names before QA migrations
   ALTER TABLE public.system_admins ENABLE ROW LEVEL SECURITY;
   CREATE POLICY "Public kan läsa system_admins" ON public.system_admins FOR SELECT USING (true);

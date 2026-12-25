@@ -90,9 +90,18 @@ export default async function handler(req, res) {
           chatSession.user_id === authenticatedUser.id ||
           chatSession.assigned_to === authenticatedUser.id;
         if (!isParticipant) {
-          const adminCheck = await verifySystemAdmin(supabase, authenticatedUser);
-          if (!adminCheck.ok) {
-            return res.status(403).json({ error: 'Åtkomst nekad till detta ärende.' });
+          // Tillåt även verifierade supportagenter (t.ex. efter unclaim/omtilldelning till annan agent) samt systemadmins
+          const { data: callerProfile } = await supabase
+            .from('profiles')
+            .select('chat_agent')
+            .eq('id', authenticatedUser.id)
+            .maybeSingle();
+          const isSupportAgent = callerProfile?.chat_agent === true;
+          if (!isSupportAgent) {
+            const adminCheck = await verifySystemAdmin(supabase, authenticatedUser);
+            if (!adminCheck.ok) {
+              return res.status(403).json({ error: 'Åtkomst nekad till detta ärende.' });
+            }
           }
         }
       } else {

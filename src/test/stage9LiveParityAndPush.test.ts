@@ -252,15 +252,24 @@ describe('Stage 9 Production-Exact Schema Parity, Push Chain & Cron Idempotency 
     expect(emailRes.rows[0].res.assigned_to).toBe(AGENT_A_ID);
     expect(emailRes.rows[0].res.assigned_name).toBe('agenta@example.test');
 
-    // 4. Atomic claim_assignment_push: first call wins (true), second duplicate call for same assignment loses (false)
+    // 4. Atomic claim_assignment_push: first call wins (true), then live on_new_chat_message
+    // advances chat_sessions.updated_at on a new message -> second call MUST STILL return false (0 duplicate push!)
     const claim1 = await runAsServiceRole(db, async () =>
       db.query<{ ok: boolean }>(`SELECT public.claim_assignment_push($1) AS ok`, [sid])
     );
-    const claim2 = await runAsServiceRole(db, async () =>
+    expect(claim1.rows[0].ok).toBe(true);
+
+    // Simulate ChatBubble inserting customer message right after auto-assign (fires live on_new_chat_message!)
+    await new Promise((r) => setTimeout(r, 25));
+    await db.query(
+      `INSERT INTO public.chat_messages (session_id, sender_type, message) VALUES ($1, 'user', 'Kundmeddelande efter tilldelning')`,
+      [sid]
+    );
+
+    const claim2AfterMsg = await runAsServiceRole(db, async () =>
       db.query<{ ok: boolean }>(`SELECT public.claim_assignment_push($1) AS ok`, [sid])
     );
-    expect(claim1.rows[0].ok).toBe(true);
-    expect(claim2.rows[0].ok).toBe(false);
+    expect(claim2AfterMsg.rows[0].ok).toBe(false);
 
     // Ordinary authenticated user MUST be denied claim_assignment_push
     await expect(
