@@ -227,16 +227,18 @@ describe('Etapp 1 – Klient- & Integritetssäkerhet (SE-088, SE-038, SE-073, SE
       expect(mockRemoveChannel).toHaveBeenCalled();
     });
 
-    it('läcker inte köplats eller återprenumererar på väntande User A-session vid kontobyte eller utloggning (SE-073)', async () => {
+    it('läcker inte köplats från User A till väntande User B och återprenumererar inte på User A vid kontobyte (SE-073)', async () => {
       const USER_A = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', email: 'a@example.test' };
       const USER_B = { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', email: 'b@example.test' };
 
-      let resolveQueueCount!: (val: { count: number; error: null }) => void;
-      const queueCountPromise = new Promise<{ count: number; error: null }>((res) => {
-        resolveQueueCount = res;
+      let resolveQueueCountA!: (val: { count: number; error: null }) => void;
+      const queueCountPromiseA = new Promise<{ count: number; error: null }>((res) => {
+        resolveQueueCountA = res;
       });
+      // User B:s egen köfråga förblir pågående så en läckt setQueuePosition(5) från User A
+      // skulle omedelbart rendera "Din köplats är 5." i User B:s väntande session!
+      const pendingQueueCountPromiseB = new Promise<{ count: number; error: null }>(() => {});
 
-      localStorage.setItem('visitor_session_id', 'visitor-shared-device');
       mockAuthState.user = USER_A;
 
       mockFrom.mockImplementation((table: string) => {
@@ -250,7 +252,9 @@ describe('Etapp 1 – Klient- & Integritetssäkerhet (SE-088, SE-038, SE-073, SE
         }
         if (table === 'chat_sessions') {
           let filteredUserId: string | null = null;
+          let filteredSessionId: string | null = null;
           let isHeadCount = false;
+          let ltCreatedAt: string | null = null;
           const b: Record<string, unknown> = {
             select: (_cols: string, opts?: { head?: boolean }) => {
               if (opts?.head) isHeadCount = true;
@@ -259,15 +263,30 @@ describe('Etapp 1 – Klient- & Integritetssäkerhet (SE-088, SE-038, SE-073, SE
             in: () => b,
             order: () => b,
             limit: () => b,
-            lt: () => (isHeadCount ? queueCountPromise : b),
-            eq: (col: string, val: string) => {
-              if (col === 'user_id') filteredUserId = val;
+            lt: (_col: string, val: string) => {
+              ltCreatedAt = val;
+              if (isHeadCount) {
+                return ltCreatedAt === '2026-01-01T10:00:00Z' ? queueCountPromiseA : pendingQueueCountPromiseB;
+              }
               return b;
             },
-            single: async () => ({ data: { created_at: '2026-01-01T10:00:00Z' }, error: null }),
+            eq: (col: string, val: string) => {
+              if (col === 'user_id') filteredUserId = val;
+              if (col === 'id') filteredSessionId = val;
+              return b;
+            },
+            single: async () => ({
+              data: {
+                created_at: filteredSessionId === 'sess-waiting-a' ? '2026-01-01T10:00:00Z' : '2026-01-01T11:00:00Z',
+              },
+              error: null,
+            }),
             maybeSingle: async () => {
               if (filteredUserId === USER_A.id) {
                 return { data: { id: 'sess-waiting-a', status: 'waiting' }, error: null };
+              }
+              if (filteredUserId === USER_B.id) {
+                return { data: { id: 'sess-waiting-b', status: 'waiting' }, error: null };
               }
               return { data: null, error: null };
             },
@@ -292,27 +311,90 @@ describe('Etapp 1 – Klient- & Integritetssäkerhet (SE-088, SE-038, SE-073, SE
         expect(mockChannel.mock.calls.some((c) => String(c[0]).includes('sess-waiting-a'))).toBe(true);
       });
 
-      // Byt användare A -> B (medan fetchQueue fortfarande är pågående)
+      // Byt användare A -> B (medan User A:s fetchQueue fortfarande är pågående)
       mockChannel.mockClear();
       mockAuthState.user = USER_B;
       rerender(React.createElement(ChatBubble));
 
-      // Verifiera att ingen ny kanal skapas för sess-waiting-a vid byte till User B
+      // Vänta tills User B:s egen 'waiting'-session är etablerad
+      await waitFor(() => {
+        expect(mockChannel.mock.calls.some((c) => String(c[0]).includes('sess-waiting-b'))).toBe(true);
+      });
+
+      // Verifiera att ingen ny kanal skapades för User A:s sess-waiting-a under kontobytet
       expect(mockChannel.mock.calls.some((c) => String(c[0]).includes('sess-waiting-a'))).toBe(false);
 
-      // Lös upp pågående kö-query från User A och verifiera att User B inte får User A:s köplats
-      resolveQueueCount({ count: 4, error: null });
-      await new Promise((r) => setTimeout(r, 20));
-
+      // Öppna User B:s väntande chatt och lös upp User A:s gamla kö-query (count=4 -> plats 5)
       const bubbleBtnB = await screen.findByRole('button', { name: '💬' });
       fireEvent.click(bubbleBtnB);
-      expect(screen.queryByText(/din köplats är/i)).toBeNull();
+      resolveQueueCountA({ count: 4, error: null });
+      await new Promise((r) => setTimeout(r, 30));
 
-      // Testa även utloggning (USER_B -> null med visitor_session_id i localStorage)
+      // Om skyddet i fetchQueue saknats skulle User B (som har status === 'waiting') visa "Din köplats är 5."
+      expect(screen.queryByText(/din köplats är 5/i)).toBeNull();
+    });
+
+    it('återprenumererar inte på User A:s aktiva session vid direkt utloggning USER_A -> null trots visitor_session_id (SE-073)', async () => {
+      const USER_A = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', email: 'a@example.test' };
+
+      localStorage.setItem('visitor_session_id', 'visitor-shared-device');
+      mockAuthState.user = USER_A;
+
+      mockFrom.mockImplementation((table: string) => {
+        if (table === 'global_settings') {
+          const b: Record<string, unknown> = {
+            select: () => b,
+            eq: () => b,
+            single: async () => ({ data: { value: 'true' }, error: null }),
+          };
+          return b;
+        }
+        if (table === 'chat_sessions') {
+          let filteredUserId: string | null = null;
+          const b: Record<string, unknown> = {
+            select: () => b,
+            in: () => b,
+            order: () => b,
+            limit: () => b,
+            eq: (col: string, val: string) => {
+              if (col === 'user_id') filteredUserId = val;
+              return b;
+            },
+            maybeSingle: async () => {
+              if (filteredUserId === USER_A.id) {
+                return { data: { id: 'sess-logout-a', status: 'active' }, error: null };
+              }
+              return { data: null, error: null };
+            },
+          };
+          return b;
+        }
+        if (table === 'chat_messages') {
+          const b: Record<string, unknown> = {
+            select: () => b,
+            eq: () => b,
+            order: async () => ({ data: [], error: null }),
+          };
+          return b;
+        }
+        return { select: () => ({ eq: () => ({ single: async () => ({ data: null, error: null }) }) }) };
+      });
+
+      const { default: ChatBubble } = await import('../components/ChatBubble');
+      const { rerender } = render(React.createElement(ChatBubble));
+
+      // Vänta tills User A:s session är etablerad och prenumererad
+      await waitFor(() => {
+        expect(mockChannel.mock.calls.some((c) => String(c[0]).includes('sess-logout-a'))).toBe(true);
+      });
+
+      // Direkt utloggning USER_A -> null medan sess-logout-a var aktiv OCH visitor_session_id finns i localStorage
       mockChannel.mockClear();
       mockAuthState.user = null;
       rerender(React.createElement(ChatBubble));
-      expect(mockChannel.mock.calls.some((c) => String(c[0]).includes('sess-waiting-a'))).toBe(false);
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(mockChannel.mock.calls.some((c) => String(c[0]).includes('sess-logout-a'))).toBe(false);
     });
 
     it('kastar bort ett sent asynkront databassvar från User A efter kontobyte till User B (race condition)', async () => {
