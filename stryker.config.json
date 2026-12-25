@@ -6,8 +6,9 @@
   },
   "checkers": [],
   "mutate": [
-    "api/_stripeHelpers.js",
-    "src/utils/stripeUrl.ts"
+    "src/engine/rules.ts",
+    "src/engine/calculator.ts",
+    "src/validators.ts"
   ],
   "coverageAnalysis": "perTest",
   "timeoutMS": 3000,

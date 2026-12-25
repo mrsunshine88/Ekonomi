@@ -1,7 +1,8 @@
 import * as ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
 import type { AppState, Profile } from './types';
-import { calculateMonth } from './store';
+import { calculateMonth, calculatePersonMonthlySummary } from './store';
+import { resolveBillAmount } from './engine/rules';
 import { sanitizeLocalStorageForGdpr } from './utils/gdprSanitizer';
 
 // Helper to style header row
@@ -90,7 +91,7 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
     
     sortedMonths.forEach(monthId => {
       const monthData = state.months[monthId];
-      const amount = monthData?.billAmounts[bill.id] !== undefined ? monthData.billAmounts[bill.id] : bill.defaultAmount;
+      const amount = resolveBillAmount(bill, monthId, monthData);
       rowData.push(amount);
     });
     
@@ -109,8 +110,7 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
     const monthData = state.months[monthId];
     let total = 0;
     state.bills.forEach(bill => {
-      const amount = monthData?.billAmounts[bill.id] !== undefined ? monthData.billAmounts[bill.id] : bill.defaultAmount;
-      total += amount;
+      total += resolveBillAmount(bill, monthId, monthData);
     });
     totalRowData1.push(total);
   });
@@ -212,7 +212,7 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
           const rowData: (string | number)[] = [bill.name];
           privateMonths.forEach(monthId => {
             const mData = state.privateMonths![monthId];
-            const amount = mData.billAmounts[bill.id] !== undefined ? mData.billAmounts[bill.id] : bill.defaultAmount;
+            const amount = resolveBillAmount(bill, monthId, mData);
             rowData.push(amount);
           });
           
@@ -227,8 +227,7 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
           const mData = state.privateMonths![monthId];
           let total = 0;
           myPrivateBills.forEach(bill => {
-            const amount = mData.billAmounts[bill.id] !== undefined ? mData.billAmounts[bill.id] : bill.defaultAmount;
-            total += amount;
+            total += resolveBillAmount(bill, monthId, mData);
           });
           totalRowData3.push(total);
         });
@@ -284,69 +283,10 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
       let r4Count = 1;
 
       sortedMonths.forEach(monthId => {
-        let totalIncome = 0;
-        if (state.incomes) {
-          const [mYear, mMonth] = monthId.split('-').map(Number);
-          let payYear = mYear;
-          let payMonth = mMonth - 1;
-          if (payMonth === 0) {
-            payMonth = 12;
-            payYear -= 1;
-          }
-          const payMonthStr = `${payYear}-${String(payMonth).padStart(2, '0')}`;
-          
-          state.incomes.forEach((inc) => {
-            if (inc.userId !== userId) return;
-            if (inc.type === 'fixed') {
-              totalIncome += inc.amount;
-            } else if (inc.type === 'variable' && inc.payDate?.startsWith(payMonthStr)) {
-              totalIncome += inc.amount;
-            }
-          });
-        }
-
-        const sharedRes = calculateMonth(state, monthId);
-        
-        let incomingSwish = 0;
-        let outgoingSwish = 0;
-        sharedRes.swishes.forEach((t) => {
-          if (t.toId === selectedAccountId) incomingSwish += t.amount;
-          if (t.fromId === selectedAccountId) outgoingSwish += t.amount;
-        });
-
-        totalIncome += incomingSwish;
-
-        let totalExpense = 0;
-
-        if (state.privateMonths?.[monthId]) {
-          const pm = state.privateMonths[monthId];
-          const activePrivate = (state.privateBills || []).filter((b) => b.userId === userId && !b.isArchived);
-          activePrivate.forEach((b) => {
-            const amt = pm.billAmounts?.[b.id] !== undefined ? pm.billAmounts[b.id] : b.defaultAmount;
-            totalExpense += amt;
-          });
-        }
-
-        const m = state.months[monthId];
-        if (m) {
-          const activeShared = state.bills.filter((b) => !b.isArchived);
-          activeShared.forEach((b) => {
-            if (b.accountId === selectedAccountId) {
-              const amt = m.billAmounts?.[b.id] !== undefined ? m.billAmounts[b.id] : b.defaultAmount;
-              totalExpense += amt;
-            }
-          });
-        }
-
-        if (selectedAccountId && sharedRes.transfersToShared[selectedAccountId]) {
-          Object.values(sharedRes.transfersToShared[selectedAccountId]).forEach((amt) => {
-            if (amt > 0) totalExpense += amt;
-          });
-        }
-
-        totalExpense += outgoingSwish;
-
-        const leftover = totalIncome - totalExpense;
+        const summary = calculatePersonMonthlySummary(state, monthId, userId);
+        const totalIncome = summary?.totalIncome || 0;
+        const totalExpense = summary?.totalExpense || 0;
+        const leftover = summary?.leftover || 0;
 
         const row = ws4.addRow([monthId, totalIncome, totalExpense, leftover]);
         r4Count++;

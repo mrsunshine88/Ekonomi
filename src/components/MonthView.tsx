@@ -1,5 +1,12 @@
 import type { Account } from '../types';
 import { useStore } from '../store';
+import {
+  getBillPaidHistory,
+  isBillActiveInMonth,
+  isBillMissingInMonth,
+  resolveBillAmount,
+  resolvePersonIncomes
+} from '../engine/rules';
 import OnboardingWizard from './OnboardingWizard';
 import PaywallModal from './PaywallModal';
 import { useState } from 'react';
@@ -64,53 +71,25 @@ export default function MonthView({ currentMonth, readOnly }: Props) {
     }
   });
 
-  // Sort all months including the current one, so we can always find the previous month
-  const allMonths = Array.from(new Set([...Object.keys(state.months), currentMonth])).sort();
-
   const totalSum = state.bills.reduce((acc, bill) => {
-    // Endast räkna med om den ska visas denna månad
-    const isActive = (!bill.startMonth || bill.startMonth <= currentMonth) && (!bill.endMonth || bill.endMonth > currentMonth);
-    const isVisible = (isActive && !bill.isArchived) || (monthData.billAmounts[bill.id] !== undefined && monthData.billAmounts[bill.id] > 0);
-    if (!isVisible) return acc;
-    const amount = monthData.billAmounts[bill.id] !== undefined ? monthData.billAmounts[bill.id] : bill.defaultAmount;
-    return acc + (amount > 0 ? amount : 0);
+    return acc + resolveBillAmount(bill, currentMonth, monthData);
   }, 0);
 
-  const hasProportionalBill = state.bills.some(b => b.splitType === 'proportional' && (((!b.startMonth || b.startMonth <= currentMonth) && (!b.endMonth || b.endMonth > currentMonth) && !b.isArchived) || (monthData.billAmounts[b.id] !== undefined && monthData.billAmounts[b.id] > 0)));
+  const hasProportionalBill = state.bills.some(
+    b => b.splitType === 'proportional' && isBillActiveInMonth(b, currentMonth, monthData)
+  );
 
   let proportionalInfo = '';
   if (hasProportionalBill) {
       const personAccounts = state.accounts.filter(a => a.type === 'person');
-      const personIncomes: Record<string, number> = {};
-      let totalHouseholdIncome = 0;
-
-      personAccounts.forEach(p => {
-        let incomeSum = 0;
-        const userIncomes = state.incomes?.filter(i => i.userId === p.id) || [];
-        userIncomes.forEach(inc => {
-          if (inc.includeInProportionalSplit !== false) {
-            if (inc.type === 'fixed') {
-              incomeSum += inc.amount;
-            } else if (inc.type === 'variable' && inc.payDate) {
-              const d = new Date(inc.payDate);
-              const nextMonthDate = new Date(d.getFullYear(), d.getMonth() + 1, 1);
-              const nextMonthStr = `${nextMonthDate.getFullYear()}-${String(nextMonthDate.getMonth() + 1).padStart(2, '0')}`;
-              if (nextMonthStr === currentMonth) {
-                incomeSum += inc.amount;
-              }
-            }
-          }
-        });
-        personIncomes[p.id] = incomeSum;
-        totalHouseholdIncome += incomeSum;
-      });
+      const { personIncomes, totalHouseholdIncome } = resolvePersonIncomes(state, currentMonth, true);
 
       if (totalHouseholdIncome > 0 && personAccounts.length > 0) {
           const parts = personAccounts.map(p => {
-             const percentage = Math.round((personIncomes[p.id] / totalHouseholdIncome) * 100);
+             const percentage = Math.round(((personIncomes[p.id] || 0) / totalHouseholdIncome) * 100);
              return `${p.name} (${percentage}%)`;
           });
-          const incomeParts = personAccounts.map(p => `${personIncomes[p.id].toLocaleString('sv-SE')} kr`);
+          const incomeParts = personAccounts.map(p => `${(personIncomes[p.id] || 0).toLocaleString('sv-SE')} kr`);
           proportionalInfo = `Proportionerlig fördelning denna månad: ${parts.join(' och ')} baserat på inkomster efter skatt (${incomeParts.join(' / ')}).`;
       } else {
           proportionalInfo = "Proportionerlig fördelning aktiv, men inga inkomster inmatade. Faller tillbaka på 50/50-fördelning.";
@@ -119,7 +98,7 @@ export default function MonthView({ currentMonth, readOnly }: Props) {
 
   const renderCategory = (account: Account) => {
     const categoryBills = state.bills
-      .filter(b => b.accountId === account.id && (((!b.startMonth || b.startMonth <= currentMonth) && (!b.endMonth || b.endMonth > currentMonth) && !b.isArchived) || (monthData.billAmounts[b.id] !== undefined && monthData.billAmounts[b.id] > 0)))
+      .filter(b => b.accountId === account.id && isBillActiveInMonth(b, currentMonth, monthData))
       .sort((a, b) => a.name.localeCompare(b.name, 'sv'));
     if (categoryBills.length === 0) return null;
 
@@ -130,16 +109,11 @@ export default function MonthView({ currentMonth, readOnly }: Props) {
         </h3>
         <div className="bill-list">
           {categoryBills.map(bill => {
-            const amount = monthData.billAmounts[bill.id] !== undefined ? monthData.billAmounts[bill.id] : bill.defaultAmount;
+            const amount = resolveBillAmount(bill, currentMonth, monthData);
             
-            // Anomaly detection
+            // Anomaly detection (endast månader där räkningen faktiskt var aktiv, SE-032)
             const isConfirmed = monthData.confirmedAnomalies?.[bill.id];
-            
-            const paidHistory = allMonths
-              .filter(m => m < currentMonth)
-              .map(m => state.months[m]?.billAmounts[bill.id] !== undefined ? state.months[m].billAmounts[bill.id] : bill.defaultAmount)
-              .filter(amt => amt > 0);
-            
+            const paidHistory = getBillPaidHistory(bill, currentMonth, state.months);
             const latestPaid = paidHistory.length > 0 ? paidHistory[paidHistory.length - 1] : bill.defaultAmount;
 
             let isAnomaly = false;
@@ -158,15 +132,7 @@ export default function MonthView({ currentMonth, readOnly }: Props) {
               }
             }
 
-            let showWarning = false;
-            if (bill.warnIfZero && amount === 0) {
-               const monthNumber = parseInt(currentMonth.split('-')[1], 10);
-               const isOddMonth = monthNumber % 2 !== 0;
-               if (bill.interval === 'all') showWarning = true;
-               else if (bill.interval === 'odd' && isOddMonth) showWarning = true;
-               else if (bill.interval === 'even' && !isOddMonth) showWarning = true;
-               else if (bill.interval === 'custom' && bill.customMonths?.includes(monthNumber)) showWarning = true;
-            }
+            const showWarning = isBillMissingInMonth(bill, currentMonth, monthData);
 
             let splitText = 'Delas lika';
             if (bill.splitType === 'proportional') {
@@ -238,12 +204,13 @@ export default function MonthView({ currentMonth, readOnly }: Props) {
                           <div className="bill-amount-wrapper" style={{ width: '100px' }}>
                             <input 
                               type="number" 
-                              value={monthData.billAmortization?.[bill.id] !== undefined ? monthData.billAmortization[bill.id] : (amount === 0 ? '' : amount)}
+                              value={monthData.billAmortization?.[bill.id] !== undefined ? (monthData.billAmortization[bill.id] === 0 ? '' : monthData.billAmortization[bill.id]) : (amount === 0 ? '' : amount)}
                               onChange={(e) => {
                                 const amortVal = e.target.value;
-                                handleUpdateAmount(currentMonth, bill.id, amount, amortVal === '' ? undefined : parseFloat(amortVal));
+                                handleUpdateAmount(currentMonth, bill.id, amount, amortVal === '' ? 0 : parseFloat(amortVal));
                               }}
                               min="0"
+                              max={amount}
                               style={{ 
                                 fontSize: '0.9rem', padding: '0.4rem 2.5rem 0.4rem 0.5rem', background: 'rgba(0,0,0,0.2)', border: '1px solid var(--border-color)', color: 'var(--text-primary)'
                               }}

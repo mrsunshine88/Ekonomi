@@ -1,9 +1,10 @@
 import { useState } from 'react';
-import { calculateMonth } from '../store';
+import { calculateMonth, calculatePersonMonthlySummary } from '../store';
 import type { AppState, CalculationResult } from '../types';
 import { useAuth } from '../AuthContext';
 import { BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, LineChart, Line, LabelList } from 'recharts';
 import { exportToExcel } from '../excel';
+import { calculateLoanProgress, normalizeLoanBreakdown, resolveBillAmount } from '../engine/rules';
 
 import { useStore } from '../store';
 
@@ -65,7 +66,7 @@ export default function Statistics() {
   const rawMonthsObj = isPrivate || isIncomeMode ? (state.privateMonths || {}) : state.months;
   
   // 1. DATA FILTERING: Only include locked/handled months
-  let validMonths: string[] = [];
+  let validMonths: string[];
   if (isIncomeMode) {
     const allIds = new Set([...Object.keys(state.months || {}), ...Object.keys(state.privateMonths || {})]);
     validMonths = Array.from(allIds).filter(monthId => {
@@ -97,41 +98,42 @@ export default function Statistics() {
     setLoadingOlder(false);
   };
   
-  const activeBills = isPrivate 
-    ? (state.privateBills || []).filter(b => b.userId === user?.id && !b.isArchived) 
-    : (state.bills || []).filter(b => !b.isArchived);
+  const allCandidateBills = isPrivate
+    ? (state.privateBills || []).filter(b => b.userId === user?.id)
+    : (state.bills || []);
 
-  // 1. Time Series Data (for Bar & Line charts)
+  // Inkludera räkningar som antingen inte är arkiverade eller har historiskt betalt belopp i någon låst månad (SE-027)
+  const relevantBills = allCandidateBills.filter(
+    b => !b.isArchived || sortedMonths.some(mId => resolveBillAmount(b, mId, rawMonthsObj[mId]) > 0)
+  );
+
+  // 1. Time Series Data (for Bar & Line charts) — prefixade nycklar förhindrar kollision med "Total" / kontonamn (SE-028)
   const timeData = sortedMonths.map(monthId => {
     const m = rawMonthsObj[monthId];
-    const amounts = m?.billAmounts || {};
     
     const accountTotals: Record<string, number> = {};
     if (!isPrivate) {
-      (state.accounts || []).forEach(acc => accountTotals[acc.name] = 0);
+      (state.accounts || []).forEach(acc => { accountTotals[`acc_${acc.id}`] = 0; });
     } else {
-      accountTotals['Privat'] = 0;
+      accountTotals['private_total'] = 0;
     }
     
     let total = 0;
-    const billMap: Record<string, number> = {};
+    const billTotals: Record<string, number> = {};
     
-    activeBills.forEach(b => {
-      const isActive = (!b.startMonth || b.startMonth <= monthId) && (!b.endMonth || b.endMonth > monthId);
-      if (!isActive && amounts[b.id] === undefined) return;
-      
-      const amt = amounts[b.id] !== undefined ? amounts[b.id] : b.defaultAmount;
-      if (!isPrivate) {
-        // @ts-ignore - accountId exists on shared bills
-        const acc = (state.accounts || []).find(a => a.id === b.accountId);
-        if (acc) {
-          accountTotals[acc.name] += amt;
+    relevantBills.forEach(b => {
+      const amt = resolveBillAmount(b, monthId, m);
+      if (amt <= 0) return;
+      if (!isPrivate && 'accountId' in b) {
+        const key = `acc_${b.accountId}`;
+        if (key in accountTotals) {
+          accountTotals[key] += amt;
         }
       } else {
-        accountTotals['Privat'] += amt;
+        accountTotals['private_total'] += amt;
       }
       total += amt;
-      billMap[b.name] = amt;
+      billTotals[`bill_${b.id}`] = amt;
     });
     
     const [year, month] = monthId.split('-');
@@ -143,7 +145,7 @@ export default function Statistics() {
       monthId,
       Total: total,
       ...accountTotals,
-      ...billMap
+      ...billTotals
     };
   });
 
@@ -166,10 +168,10 @@ export default function Statistics() {
   let totalActiveBillsCount = 0;
   
   if (sortedMonths.length > 0) {
-    const lastMonth = rawMonthsObj[sortedMonths[sortedMonths.length - 1]];
-    const amounts = lastMonth?.billAmounts || {};
-    activeBills.forEach(b => {
-      const amt = amounts[b.id] !== undefined ? amounts[b.id] : b.defaultAmount;
+    const lastMonthId = sortedMonths[sortedMonths.length - 1];
+    const lastMonth = rawMonthsObj[lastMonthId];
+    relevantBills.forEach(b => {
+      const amt = resolveBillAmount(b, lastMonthId, lastMonth);
       if (amt > 0) {
           totalActiveBillsCount++;
           if (amt > highestBill.amount) highestBill = { name: b.name, amount: amt };
@@ -180,34 +182,32 @@ export default function Statistics() {
   if (lowestBill.amount === Infinity) lowestBill.amount = 0;
 
   // Find most volatile bills for Line Chart
-  const volatileBills = activeBills.map(b => {
+  const volatileBills = relevantBills.map(b => {
     let min = Infinity;
     let max = -Infinity;
     sortedMonths.forEach(mId => {
-      const amounts = rawMonthsObj[mId]?.billAmounts || {};
-      const amt = amounts[b.id] !== undefined ? amounts[b.id] : b.defaultAmount;
+      const amt = resolveBillAmount(b, mId, rawMonthsObj[mId]);
       if (amt > 0) { 
         if (amt < min) min = amt;
         if (amt > max) max = amt;
       }
     });
     const volatility = (max === -Infinity || min === Infinity) ? 0 : max - min;
-    return { name: b.name, volatility, min, max };
+    return { id: b.id, name: b.name, volatility, min, max };
   }).filter(b => b.volatility > 0).sort((a, b) => b.volatility - a.volatility).slice(0, 5);
 
   // Calculate Movers
-  const diffs = activeBills.map(b => {
-    const paidHistory = sortedMonths.map(mId => {
-      const amounts = rawMonthsObj[mId]?.billAmounts || {};
-      return amounts[b.id] !== undefined ? amounts[b.id] : b.defaultAmount;
-    }).filter(amt => amt > 0); 
+  const diffs = relevantBills.map(b => {
+    const paidHistory = sortedMonths
+      .map(mId => resolveBillAmount(b, mId, rawMonthsObj[mId]))
+      .filter(amt => amt > 0); 
     
     if (paidHistory.length >= 2) {
       const latest = paidHistory[paidHistory.length - 1];
       const previous = paidHistory[paidHistory.length - 2];
-      return { name: b.name, Skillnad: latest - previous };
+      return { id: b.id, name: b.name, Skillnad: latest - previous };
     }
-    return { name: b.name, Skillnad: 0 };
+    return { id: b.id, name: b.name, Skillnad: 0 };
   }).filter(m => m.Skillnad !== 0).sort((a, b) => b.Skillnad - a.Skillnad);
   
   const topIncreases = diffs.filter(d => d.Skillnad > 0).slice(0, 3);
@@ -215,20 +215,20 @@ export default function Statistics() {
   const moversData = [...topIncreases, ...topDecreases];
 
   // Calculate Average Pie Chart (Total Distribution)
-  let pieData: {name: string, value: number}[] = [];
+  let pieData: {name: string, value: number}[];
   if (!isPrivate) {
     pieData = (state.accounts || []).map(acc => {
       let sum = 0;
       if (timeData.length > 0) {
-        sum = timeData.reduce((accTotal, d) => accTotal + (Number((d as Record<string, string | number>)[acc.name]) || 0), 0) / timeData.length;
+        sum = timeData.reduce((accTotal, d) => accTotal + (Number((d as Record<string, string | number>)[`acc_${acc.id}`]) || 0), 0) / timeData.length;
       }
       return { name: acc.name, value: sum };
     }).filter(p => p.value > 0);
   } else {
-    pieData = activeBills.map(b => {
+    pieData = relevantBills.map(b => {
       let sum = 0;
       if (timeData.length > 0) {
-        sum = timeData.reduce((accTotal, d) => accTotal + (Number((d as Record<string, string | number>)[b.name]) || 0), 0) / timeData.length;
+        sum = timeData.reduce((accTotal, d) => accTotal + (Number((d as Record<string, string | number>)[`bill_${b.id}`]) || 0), 0) / timeData.length;
       }
       return { name: b.name, value: sum };
     }).sort((a, b) => b.value - a.value).slice(0, 5).filter(p => p.value > 0);
@@ -258,24 +258,23 @@ export default function Statistics() {
     }).reverse();
   }
 
-  const loanStats = activeBills.filter(b => b.isLoan && b.totalDebt !== undefined).map(loan => {
+  const loanStats = relevantBills.filter(b => b.isLoan && b.totalDebt !== undefined).map(loan => {
     let paidSoFar = 0;
     sortedMonths.forEach(monthId => {
       const m = rawMonthsObj[monthId];
-      let amort = 0;
-      if (m && m.billAmortization && m.billAmortization[loan.id] !== undefined) {
-         amort = m.billAmortization[loan.id];
-      } else {
-         amort = (m && m.billAmounts && m.billAmounts[loan.id]) !== undefined ? m.billAmounts[loan.id] : loan.defaultAmount;
-      }
-      paidSoFar += amort;
+      const amount = resolveBillAmount(loan, monthId, m);
+      if (amount <= 0) return;
+      const rawAmort = m?.billAmortization?.[loan.id];
+      const normalized = normalizeLoanBreakdown(amount, rawAmort, loan.fixedFee);
+      paidSoFar += normalized.amortization;
     });
-    
+
+    const stats = calculateLoanProgress(paidSoFar, loan.totalDebt!);
     return {
        ...loan,
-       paidSoFar,
-       remaining: Math.max(0, loan.totalDebt! - paidSoFar),
-       progress: Math.min(100, (paidSoFar / loan.totalDebt!) * 100)
+       paidSoFar: stats.paidSoFar,
+       remaining: stats.remaining,
+       progress: stats.progress
     };
   });
 
@@ -396,10 +395,10 @@ export default function Statistics() {
                   <Legend iconType="circle" wrapperStyle={{ paddingTop: '1rem' }} />
                   {!isPrivate ? (
                     (state.accounts || []).map((acc, index) => (
-                      <Bar key={acc.id} dataKey={acc.name} stackId="a" fill={COLORS[index % COLORS.length]} radius={index === (state.accounts || []).length - 1 ? [6, 6, 0, 0] : [0, 0, 0, 0]} maxBarSize={60} />
+                      <Bar key={acc.id} dataKey={`acc_${acc.id}`} name={acc.name} stackId="a" fill={COLORS[index % COLORS.length]} radius={index === (state.accounts || []).length - 1 ? [6, 6, 0, 0] : [0, 0, 0, 0]} maxBarSize={60} />
                     ))
                   ) : (
-                    <Bar dataKey="Privat" stackId="a" fill="url(#colorUv)" radius={[6, 6, 0, 0]} maxBarSize={60} />
+                    <Bar dataKey="private_total" name="Privat" stackId="a" fill="url(#colorUv)" radius={[6, 6, 0, 0]} maxBarSize={60} />
                   )}
                   <defs>
                     <linearGradient id="colorUv" x1="0" y1="0" x2="0" y2="1">
@@ -598,76 +597,12 @@ function InkomstUtgiftView({ state, user: realUser, sortedMonths }: { state: App
     );
   }
 
-  // Bygg upp tidsdata
+  // Bygg upp tidsdata via gemensam beräkningsmotor (inkluderar autogiro & Swish netto, SE-027)
   const timeData = [...sortedMonths].map(monthId => {
-    let totalIncome = 0;
-    if (state.incomes) {
-      const [mYear, mMonth] = monthId.split('-').map(Number);
-      let payYear = mYear;
-      let payMonth = mMonth - 1;
-      if (payMonth === 0) {
-        payMonth = 12;
-        payYear -= 1;
-      }
-      const payMonthStr = `${payYear}-${String(payMonth).padStart(2, '0')}`;
-      
-      state.incomes.forEach((i: any) => {
-        if (i.userId === user?.id) {
-          if (i.type === 'fixed') {
-            totalIncome += i.amount;
-          } else if (i.type === 'variable' && i.payDate && i.payDate.startsWith(payMonthStr)) {
-            totalIncome += i.amount;
-          }
-        }
-      });
-    }
-
-    const sharedRes = calculateMonth(state, monthId);
-    
-    let incomingSwish = 0;
-    let outgoingSwish = 0;
-    sharedRes.swishes.forEach((t: { fromId: string; toId: string; amount: number }) => {
-      if (t.toId === selectedAccountId) incomingSwish += t.amount;
-      if (t.fromId === selectedAccountId) outgoingSwish += t.amount;
-    });
-
-    totalIncome += incomingSwish;
-
-    let totalExpense = 0;
-
-    if (state.privateMonths?.[monthId]) {
-      const pm = state.privateMonths[monthId];
-      const activePrivate = (state.privateBills || []).filter((b: { userId: string; isArchived?: boolean; startMonth?: string; endMonth?: string; id: string }) => b.userId === user?.id && !b.isArchived);
-      activePrivate.forEach((b: { id: string; defaultAmount: number; startMonth?: string; endMonth?: string }) => {
-        const isActive = (!b.startMonth || b.startMonth <= monthId) && (!b.endMonth || b.endMonth > monthId);
-        if (!isActive && pm.billAmounts?.[b.id] === undefined) return;
-        const amt = pm.billAmounts?.[b.id] !== undefined ? pm.billAmounts[b.id] : b.defaultAmount;
-        totalExpense += amt;
-      });
-    }
-
-    const m = state.months[monthId];
-    if (m) {
-      const activeShared = (state.bills || []).filter((b: { isArchived?: boolean; startMonth?: string; endMonth?: string; id: string }) => !b.isArchived);
-      activeShared.forEach((b: { accountId: string; id: string; defaultAmount: number; startMonth?: string; endMonth?: string }) => {
-        if (b.accountId === selectedAccountId) {
-          const isActive = (!b.startMonth || b.startMonth <= monthId) && (!b.endMonth || b.endMonth > monthId);
-          if (!isActive && m.billAmounts?.[b.id] === undefined) return;
-          const amt = m.billAmounts?.[b.id] !== undefined ? m.billAmounts[b.id] : b.defaultAmount;
-          totalExpense += amt;
-        }
-      });
-    }
-
-    if (selectedAccountId && sharedRes.transfersToShared[selectedAccountId]) {
-      Object.values(sharedRes.transfersToShared[selectedAccountId]).forEach((amt) => {
-        if (Number(amt) > 0) totalExpense += Number(amt);
-      });
-    }
-
-    totalExpense += outgoingSwish;
-
-    const leftover = totalIncome - totalExpense;
+    const summary = calculatePersonMonthlySummary(state, monthId, user.id);
+    const totalIncome = summary?.totalIncome || 0;
+    const totalExpense = summary?.totalExpense || 0;
+    const leftover = summary?.leftover || 0;
 
     const [year, month] = monthId.split('-');
     const monthNames = ["Jan", "Feb", "Mar", "Apr", "Maj", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dec"];

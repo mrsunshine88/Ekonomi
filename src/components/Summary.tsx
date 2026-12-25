@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useStore, calculateMonth } from '../store';
+import { isBillMissingInMonth } from '../engine/rules';
 
 const formatPersonName = (rawName: string) => {
   let name = rawName.replace(/\bkontot?\b/gi, '').trim();
@@ -29,22 +30,7 @@ export default function Summary({ currentMonth }: Props) {
   const [warningModal, setWarningModal] = useState<{ visible: boolean; bills: typeof state.bills }>({ visible: false, bills: [] });
   const handled = monthData.handledPayments || {};
 
-  const missingBills = state.bills.filter(bill => {
-    if (bill.startMonth && bill.startMonth > currentMonth) return false;
-    if (bill.endMonth && bill.endMonth <= currentMonth) return false;
-
-    const amount = monthData.billAmounts[bill.id] !== undefined ? monthData.billAmounts[bill.id] : bill.defaultAmount;
-    if (bill.warnIfZero && amount === 0) {
-      const monthNumber = parseInt((monthData.monthId || currentMonth).split('-')[1], 10);
-      const isOddMonth = monthNumber % 2 !== 0;
-      
-      if (bill.interval === 'all') return true;
-      if (bill.interval === 'odd' && isOddMonth) return true;
-      if (bill.interval === 'even' && !isOddMonth) return true;
-      if (bill.interval === 'custom' && bill.customMonths?.includes(monthNumber)) return true;
-    }
-    return false;
-  });
+  const missingBills = state.bills.filter(bill => isBillMissingInMonth(bill, currentMonth, monthData));
 
   const missingPersonBills = missingBills.filter(b => {
     const acc = state.accounts.find(a => a.id === b.accountId);

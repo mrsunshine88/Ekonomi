@@ -2,6 +2,12 @@
 import { useState, useEffect } from 'react';
 import { useAuth } from '../AuthContext';
 import { useStore } from '../store';
+import {
+  getBillPaidHistory,
+  isBillActiveInMonth,
+  isBillMissingInMonth,
+  resolveBillAmount
+} from '../engine/rules';
 
 interface Props {
   currentMonth: string;
@@ -36,21 +42,13 @@ export default function PrivateView({ currentMonth }: Props) {
   const monthData = state.privateMonths?.[currentMonth] || { monthId: currentMonth, billAmounts: {}, handledPayments: {} };
   
   const myBills = (state.privateBills || [])
-    .filter(b => {
-      if (b.startMonth && b.startMonth > currentMonth) return false;
-      if (b.endMonth && b.endMonth <= currentMonth) return false;
-      return b.userId === activeUserId && (!b.isArchived || (monthData.billAmounts[b.id] !== undefined && monthData.billAmounts[b.id] > 0));
-    })
+    .filter(b => b.userId === activeUserId && isBillActiveInMonth(b, currentMonth, monthData))
     .sort((a, b) => a.name.localeCompare(b.name, 'sv'));
   
   const isLocked = isViewingOther || (monthData.isLocked || false);
 
-  // Sort all months for history tracking
-  const allMonths = Array.from(new Set([...Object.keys(state.privateMonths || {}), currentMonth])).sort();
-
   const totalPrivateCost = myBills.reduce((acc, bill) => {
-    const amt = monthData.billAmounts[bill.id] !== undefined ? monthData.billAmounts[bill.id] : bill.defaultAmount;
-    return acc + amt;
+    return acc + resolveBillAmount(bill, currentMonth, monthData);
   }, 0);
 
   return (
@@ -117,15 +115,11 @@ export default function PrivateView({ currentMonth }: Props) {
           
           <div className="bill-list">
             {myBills.map(bill => {
-              const amount = monthData.billAmounts[bill.id] !== undefined ? monthData.billAmounts[bill.id] : bill.defaultAmount;
+              const amount = resolveBillAmount(bill, currentMonth, monthData);
               
-              // Anomaly detection
+              // Anomaly detection (SE-032)
               const isConfirmed = monthData.confirmedAnomalies?.[bill.id];
-              const paidHistory = allMonths
-                .filter(m => m < currentMonth)
-                .map(m => state.privateMonths?.[m]?.billAmounts[bill.id] !== undefined ? state.privateMonths[m].billAmounts[bill.id] : bill.defaultAmount)
-                .filter(amt => amt > 0);
-              
+              const paidHistory = getBillPaidHistory(bill, currentMonth, state.privateMonths || {});
               const latestPaid = paidHistory.length > 0 ? paidHistory[paidHistory.length - 1] : bill.defaultAmount;
 
               let isAnomaly = false;
@@ -144,15 +138,7 @@ export default function PrivateView({ currentMonth }: Props) {
                 }
               }
 
-              let showWarning = false;
-              if (bill.warnIfZero && amount === 0 && !isLocked) {
-                 const monthNumber = parseInt(currentMonth.split('-')[1], 10);
-                 const isOddMonth = monthNumber % 2 !== 0;
-                 if (bill.interval === 'all') showWarning = true;
-                 else if (bill.interval === 'odd' && isOddMonth) showWarning = true;
-                 else if (bill.interval === 'even' && !isOddMonth) showWarning = true;
-                 else if (bill.interval === 'custom' && bill.customMonths?.includes(monthNumber)) showWarning = true;
-              }
+              const showWarning = !isLocked && isBillMissingInMonth(bill, currentMonth, monthData);
 
               return (
                 <div key={bill.id} className="bill-row" style={{ alignItems: isAnomaly ? 'flex-start' : 'center' }}>
@@ -217,12 +203,13 @@ export default function PrivateView({ currentMonth }: Props) {
                             <div className="bill-amount-wrapper" style={{ width: '100px' }}>
                               <input 
                                 type="number" 
-                                value={monthData.billAmortization?.[bill.id] !== undefined ? monthData.billAmortization[bill.id] : (amount === 0 ? '' : amount)}
+                                value={monthData.billAmortization?.[bill.id] !== undefined ? (monthData.billAmortization[bill.id] === 0 ? '' : monthData.billAmortization[bill.id]) : (amount === 0 ? '' : amount)}
                                 onChange={(e) => {
                                   const amortVal = e.target.value;
-                                  updatePrivateBillAmount(currentMonth, bill.id, amount, amortVal === '' ? undefined : parseFloat(amortVal));
+                                  updatePrivateBillAmount(currentMonth, bill.id, amount, amortVal === '' ? 0 : parseFloat(amortVal));
                                 }}
                                 min="0"
+                                max={amount}
                                 style={{ 
                                   fontSize: '0.9rem', padding: '0.4rem 2.5rem 0.4rem 0.5rem', background: 'rgba(0,0,0,0.2)', border: '1px solid var(--border-color)', color: 'var(--text-primary)'
                                 }}

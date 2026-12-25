@@ -6,6 +6,7 @@ import toast from 'react-hot-toast';
 import * as Sentry from '@sentry/react';
 import { runRelationalMigration } from './migrateToRelational';
 import { safeParseAmount, safeParseBill, safeParseAccount, safeParsePrivateBill } from './validators';
+import { normalizeLoanBreakdown } from './engine/rules';
 
 const DEFAULT_ACCOUNTS: Account[] = [
   { id: 'shared_1', name: 'Gemensamt konto', type: 'shared', transferMethod: 'transfer' },
@@ -492,16 +493,12 @@ export const useStore = create<StoreState>((set, get) => ({
     const { householdId, state } = get();
     
     const bill = state.bills.find(b => b.id === billId);
-    let amort = inputAmortization;
-    if (amort === undefined || amort === null || isNaN(amort)) amort = validatedAmount;
-    
-    let fee = 0;
-    let interest = 0;
-    if (bill && bill.isLoan) {
-      fee = bill.fixedFee || 0;
-      interest = validatedAmount - amort - fee;
-      if (interest < 0) interest = 0;
-    }
+    const loan = bill?.isLoan
+      ? normalizeLoanBreakdown(validatedAmount, inputAmortization, bill.fixedFee)
+      : { amount: validatedAmount, amortization: validatedAmount, fee: 0, interest: 0 };
+    const amort = loan.amortization;
+    const fee = loan.fee;
+    const interest = loan.interest;
 
     const monthData = state.months[monthId] || { monthId, billAmounts: {}, handledPayments: {} };
     set({ state: { ...state, months: { ...state.months, [monthId]: { ...monthData, 
@@ -580,7 +577,7 @@ export const useStore = create<StoreState>((set, get) => ({
     set({ state: { ...state, bills: [...state.bills, validBill] } });
     if (get().isDemoMode) return;
     if (householdId) {
-      await safeDb(supabase.from('bills').insert({ id: validBill.id, household_id: householdId, name: validBill.name, account_id: validBill.accountId, split_type: validBill.splitType, custom_split: validBill.customSplit, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_loan: validBill.isLoan, total_debt: validBill.totalDebt, is_auto_transfer: validBill.isAutoTransfer, start_month: validBill.startMonth, end_month: validBill.endMonth }));
+      await safeDb(supabase.from('bills').insert({ id: validBill.id, household_id: householdId, name: validBill.name, account_id: validBill.accountId, split_type: validBill.splitType, custom_split: validBill.customSplit, default_amount: validBill.defaultAmount, interval: validBill.interval, custom_months: validBill.customMonths || [], warn_if_zero: validBill.warnIfZero, is_loan: validBill.isLoan, total_debt: validBill.totalDebt, fixed_fee: validBill.fixedFee, is_auto_transfer: validBill.isAutoTransfer, start_month: validBill.startMonth, end_month: validBill.endMonth }));
     }
   },
 
@@ -877,16 +874,12 @@ export const useStore = create<StoreState>((set, get) => ({
     const { householdId, userId, state } = get();
     
     const bill = state.privateBills?.find(b => b.id === billId);
-    let amort = inputAmortization;
-    if (amort === undefined || amort === null || isNaN(amort)) amort = validatedAmount;
-    
-    let fee = 0;
-    let interest = 0;
-    if (bill && bill.isLoan) {
-      fee = bill.fixedFee || 0;
-      interest = validatedAmount - amort - fee;
-      if (interest < 0) interest = 0;
-    }
+    const loan = bill?.isLoan
+      ? normalizeLoanBreakdown(validatedAmount, inputAmortization, bill.fixedFee)
+      : { amount: validatedAmount, amortization: validatedAmount, fee: 0, interest: 0 };
+    const amort = loan.amortization;
+    const fee = loan.fee;
+    const interest = loan.interest;
 
     const pMonths = state.privateMonths || {};
     const mData = pMonths[monthId] || { monthId, billAmounts: {} };
@@ -1213,5 +1206,5 @@ export const useStore = create<StoreState>((set, get) => ({
 
 }));
 
-export { calculateMonth } from './engine/calculator';
+export { calculateMonth, calculatePersonMonthlySummary } from './engine/calculator';
 
