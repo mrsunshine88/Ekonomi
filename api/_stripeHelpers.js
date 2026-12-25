@@ -135,10 +135,47 @@ export function sanitizeFunnelSessionId(value) {
 }
 
 /**
+ * Extraherar ett Stripe-objekt-ID säkert oavsett om fältet är en sträng ('cus_123')
+ * eller ett expanderat Stripe-objekt ({ id: 'cus_123' }).
+ */
+export function extractStripeId(value) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (value && typeof value.id === 'string') {
+    const trimmed = value.id.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  return null;
+}
+
+/**
+ * Avgör om ett checkout.session.completed-event ska behandlas som en giltig prenumeration.
+ * Ignorerar icke-prenumerationslägen och avvisar obetalda ('unpaid') sessioner,
+ * medan 'paid' och 'no_payment_required' (t.ex. 14 dagars provperiod) godtas.
+ */
+export function isEligibleSubscriptionCheckout(sessionObj) {
+  if (!sessionObj || typeof sessionObj !== 'object') {
+    return false;
+  }
+  if (typeof sessionObj.mode === 'string' && sessionObj.mode !== 'subscription') {
+    return false;
+  }
+  if (sessionObj.payment_status === 'unpaid') {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Avgör fallback-målstatus enbart från Stripe-eventet när auktoritativ prenumerationslista är tom.
  */
 export function getFallbackStatusForWebhookEvent(eventType, eventObject) {
-  if (eventType === 'checkout.session.completed' || eventType === 'invoice.payment_succeeded') {
+  if (eventType === 'checkout.session.completed') {
+    return isEligibleSubscriptionCheckout(eventObject) ? 'active' : null;
+  }
+  if (eventType === 'invoice.payment_succeeded') {
     return 'active';
   }
   if (eventType === 'invoice.payment_failed') {

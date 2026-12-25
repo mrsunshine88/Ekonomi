@@ -357,6 +357,7 @@ export const CORE_SCHEMA_SQL = `
 
   -- RLS & grundläggande behörigheter
   GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;
+  GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
   GRANT SELECT ON public.global_settings TO anon;
 
   ALTER TABLE public.households ENABLE ROW LEVEL SECURITY;

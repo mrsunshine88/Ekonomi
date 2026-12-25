@@ -2,7 +2,9 @@ import { createClient } from '@supabase/supabase-js';
 import Stripe from 'stripe';
 import { isValidUuid } from './_auth.js';
 import {
+  extractStripeId,
   getFallbackStatusForWebhookEvent,
+  isEligibleSubscriptionCheckout,
   resolveAuthoritativeStatusFromSubscriptions,
   sanitizeFunnelSessionId,
 } from './_stripeHelpers.js';
@@ -84,7 +86,12 @@ export default async function handler(req, res) {
     }
 
     const obj = event.data && event.data.object ? event.data.object : {};
-    const customerId = typeof obj.customer === 'string' ? obj.customer : null;
+
+    if (event.type === 'checkout.session.completed' && !isEligibleSubscriptionCheckout(obj)) {
+      return res.status(200).json({ received: true, ignored: true });
+    }
+
+    const customerId = extractStripeId(obj.customer);
     const rawHouseholdId = obj.client_reference_id || obj.metadata?.household_id || null;
     const householdId = isValidUuid(rawHouseholdId) ? rawHouseholdId.trim() : null;
     const rawUserId = obj.metadata?.user_id || null;
@@ -94,17 +101,14 @@ export default async function handler(req, res) {
     // 3. Auktoritativ statusverifiering mot Stripe API (löser identiska event.created, sena event & multipla prenumerationer, SE-102)
     let authoritativeStatus = null;
     let authoritativeSubscriptionId =
-      typeof obj.subscription === 'string'
-        ? obj.subscription
-        : event.type.startsWith('customer.subscription.') && typeof obj.id === 'string'
-          ? obj.id
-          : null;
+      extractStripeId(obj.subscription) ||
+      (event.type.startsWith('customer.subscription.') ? extractStripeId(obj.id) : null);
 
     if (customerId) {
       const subList = await stripe.subscriptions.list({
         customer: customerId,
         status: 'all',
-        limit: 20,
+        limit: 100,
       });
       const resolved = resolveAuthoritativeStatusFromSubscriptions(subList?.data);
       if (resolved.status) {

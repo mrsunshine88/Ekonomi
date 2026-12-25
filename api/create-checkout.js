@@ -61,6 +61,8 @@ export default async function handler(req, res) {
   }
 
   let customerIdToPersist = lockResult.stripe_customer_id || null;
+  let responseStatus = 500;
+  let responseBody = { error: 'Kunde inte starta betalningssessionen.' };
 
   try {
     // 4. Hämta Stripe-nycklar och kontrollera att de är icke-tomma (SE-017)
@@ -70,75 +72,90 @@ export default async function handler(req, res) {
       .in('key', ['STRIPE_SECRET_KEY', 'STRIPE_PRICE_ID']);
 
     if (secretsError || !Array.isArray(secrets)) {
-      return res.status(500).json({ error: 'Stripe is not configured in Admin Dashboard.' });
-    }
+      responseStatus = 500;
+      responseBody = { error: 'Stripe is not configured in Admin Dashboard.' };
+    } else {
+      const stripeSecret = (secrets.find((s) => s.key === 'STRIPE_SECRET_KEY')?.value || '').trim();
+      const priceId = (secrets.find((s) => s.key === 'STRIPE_PRICE_ID')?.value || '').trim();
 
-    const stripeSecret = (secrets.find((s) => s.key === 'STRIPE_SECRET_KEY')?.value || '').trim();
-    const priceId = (secrets.find((s) => s.key === 'STRIPE_PRICE_ID')?.value || '').trim();
+      if (!stripeSecret || !priceId) {
+        responseStatus = 500;
+        responseBody = { error: 'Incomplete Stripe configuration.' };
+      } else {
+        const stripe = new Stripe(stripeSecret, { apiVersion: '2023-10-16' });
 
-    if (!stripeSecret || !priceId) {
-      return res.status(500).json({ error: 'Incomplete Stripe configuration.' });
-    }
+        // 5. Återanvänd befintlig Stripe-kund (ingen ny 14-dagars provperiod), eller skapa kund 1 gång för ny kund
+        const isReturningCustomer = Boolean(lockResult.stripe_customer_id);
+        if (!customerIdToPersist) {
+          const customer = await stripe.customers.create({
+            email: auth.user.email || undefined,
+            metadata: {
+              household_id: householdId,
+            },
+          });
+          customerIdToPersist = customer.id;
+        }
 
-    const stripe = new Stripe(stripeSecret, { apiVersion: '2023-10-16' });
+        // Använd server-side APP_URL (aldrig obetrodd req.headers.host, SE-010)
+        const origin = resolveAppOrigin(process.env);
+        const funnelSessionId = sanitizeFunnelSessionId(body.funnelSessionId);
 
-    // 5. Återanvänd befintlig Stripe-kund (ingen ny 14-dagars provperiod), eller skapa kund 1 gång för ny kund
-    const isReturningCustomer = Boolean(lockResult.stripe_customer_id);
-    if (!customerIdToPersist) {
-      const customer = await stripe.customers.create({
-        email: auth.user.email || undefined,
-        metadata: {
+        const metadata = {
           household_id: householdId,
-        },
-      });
-      customerIdToPersist = customer.id;
+          user_id: auth.user.id,
+        };
+        if (funnelSessionId) {
+          metadata.funnel_session_id = funnelSessionId;
+        }
+
+        const subscriptionData = {
+          metadata: {
+            household_id: householdId,
+          },
+        };
+        if (!isReturningCustomer) {
+          subscriptionData.trial_period_days = 14;
+        }
+
+        const session = await stripe.checkout.sessions.create({
+          payment_method_types: ['card'],
+          line_items: [
+            {
+              price: priceId,
+              quantity: 1,
+            },
+          ],
+          mode: 'subscription',
+          success_url: `${origin}?session_id={CHECKOUT_SESSION_ID}`,
+          cancel_url: origin,
+          customer: customerIdToPersist,
+          client_reference_id: householdId,
+          metadata,
+          subscription_data: subscriptionData,
+        });
+
+        responseStatus = 200;
+        responseBody = { url: session.url };
+      }
     }
-
-    // Använd server-side APP_URL (aldrig obetrodd req.headers.host, SE-010)
-    const origin = resolveAppOrigin(process.env);
-    const funnelSessionId = sanitizeFunnelSessionId(body.funnelSessionId);
-
-    const metadata = {
-      household_id: householdId,
-      user_id: auth.user.id,
-    };
-    if (funnelSessionId) {
-      metadata.funnel_session_id = funnelSessionId;
-    }
-
-    const checkoutParams = {
-      payment_method_types: ['card'],
-      line_items: [
-        {
-          price: priceId,
-          quantity: 1,
-        },
-      ],
-      mode: 'subscription',
-      success_url: `${origin}?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: origin,
-      customer: customerIdToPersist,
-      client_reference_id: householdId,
-      metadata,
-    };
-
-    if (!isReturningCustomer) {
-      checkoutParams.subscription_data = {
-        trial_period_days: 14,
-      };
-    }
-
-    const session = await stripe.checkout.sessions.create(checkoutParams);
-
-    return res.status(200).json({ url: session.url });
   } catch (error) {
     console.error('Stripe Checkout Error:', error);
-    return res.status(500).json({ error: 'Kunde inte starta betalningssessionen.' });
+    responseStatus = 500;
+    responseBody = { error: 'Kunde inte starta betalningssessionen.' };
   } finally {
-    // Släpp alltid checkout-låset och spara eventuell nyskapad stripe_customer_id atomärt
-    await supabase.rpc('release_household_checkout_lock', {
-      p_household_id: householdId,
-      p_stripe_customer_id: customerIdToPersist,
-    });
+    // Släpp alltid checkout-låset och spara eventuell nyskapad stripe_customer_id INNAN HTTP-svaret skickas
+    try {
+      const { error: releaseError } = await supabase.rpc('release_household_checkout_lock', {
+        p_household_id: householdId,
+        p_stripe_customer_id: customerIdToPersist,
+      });
+      if (releaseError) {
+        console.error('Failed to release household checkout lock:', releaseError);
+      }
+    } catch (releaseErr) {
+      console.error('Unexpected error releasing household checkout lock:', releaseErr);
+    }
   }
+
+  return res.status(responseStatus).json(responseBody);
 }

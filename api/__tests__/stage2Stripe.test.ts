@@ -374,7 +374,10 @@ describe('Etapp 2 – Stripe, betalningssäkerhet, 3-nyckelkontroll, APP_URL & W
       expect(mockStripeCheckoutCreate).toHaveBeenCalledWith(
         expect.objectContaining({
           customer: 'cus_newly_created_123',
-          subscription_data: { trial_period_days: 14 },
+          subscription_data: {
+            trial_period_days: 14,
+            metadata: { household_id: HH_ID },
+          },
         })
       );
       // Verifiera att låset släpps med nyskapad customer_id sparad
@@ -382,6 +385,54 @@ describe('Etapp 2 – Stripe, betalningssäkerhet, 3-nyckelkontroll, APP_URL & W
         p_household_id: HH_ID,
         p_stripe_customer_id: 'cus_newly_created_123',
       });
+    });
+
+    it('släpper checkout-låset och sparar stripe_customer_id INNAN HTTP-svaret skickas (serverless-race)', async () => {
+      const callOrder: string[] = [];
+      mockSupabaseAuthGetUser.mockResolvedValue({
+        data: { user: { id: USER_ID, email: 'order@example.test' } },
+        error: null,
+      });
+      mockSupabaseFrom.mockImplementation((table: string) => {
+        if (table === 'profiles') return createTableBuilder(() => ({ data: { household_id: HH_ID }, error: null }));
+        if (table === 'admin_secrets') {
+          return createTableBuilder(() => ({
+            data: [
+              { key: 'STRIPE_SECRET_KEY', value: 'sk_test_123' },
+              { key: 'STRIPE_PRICE_ID', value: 'price_123' },
+            ],
+            error: null,
+          }));
+        }
+        return createTableBuilder(() => ({ data: null, error: null }));
+      });
+      mockSupabaseRpc.mockImplementation(async (name: string) => {
+        callOrder.push(`rpc:${name}`);
+        if (name === 'acquire_household_checkout_lock') {
+          return { data: { ok: true, stripe_status: 'free', stripe_customer_id: null }, error: null };
+        }
+        return { data: null, error: null };
+      });
+
+      const { default: handler } = await import('../create-checkout.js');
+      const res = createMockRes();
+      const origJson = res.json.bind(res);
+      res.json = (payload: unknown) => {
+        callOrder.push('res:json');
+        return origJson(payload);
+      };
+
+      await handler(
+        { method: 'POST', headers: { authorization: 'Bearer jwt' }, body: { householdId: HH_ID } } as unknown as IncomingMessage,
+        res as unknown as ServerResponse
+      );
+
+      expect(res.statusCode).toBe(200);
+      expect(callOrder).toEqual([
+        'rpc:acquire_household_checkout_lock',
+        'rpc:release_household_checkout_lock',
+        'res:json',
+      ]);
     });
   });
 
@@ -585,6 +636,76 @@ describe('Etapp 2 – Stripe, betalningssäkerhet, 3-nyckelkontroll, APP_URL & W
         2,
         'process_stripe_webhook_event',
         expect.objectContaining({ p_event_id: 'evt_ts_b', p_target_status: 'active' })
+      );
+    });
+
+    it('ignorerar obetald/icke-prenumerations-checkout och stödjer expanderade Stripe-objekt samt limit:100', async () => {
+      mockSupabaseFrom.mockImplementation((table: string) => {
+        if (table === 'admin_secrets') {
+          return createTableBuilder(() => ({
+            data: [
+              { key: 'STRIPE_SECRET_KEY', value: 'sk_test_123' },
+              { key: 'STRIPE_WEBHOOK_SECRET', value: WEBHOOK_SECRET },
+            ],
+            error: null,
+          }));
+        }
+        return createTableBuilder(() => ({ data: null, error: null }));
+      });
+      const { default: handler } = await import('../stripe-webhook.js');
+
+      // Obetald checkout ignoreras
+      const unpaidReq = createSignedWebhookReq(
+        {
+          id: 'evt_unpaid_1',
+          type: 'checkout.session.completed',
+          created: 1700000600,
+          data: { object: { mode: 'subscription', payment_status: 'unpaid', customer: 'cus_u' } },
+        },
+        WEBHOOK_SECRET
+      );
+      const unpaidRes = createMockRes();
+      await handler(unpaidReq as unknown as IncomingMessage, unpaidRes as unknown as ServerResponse);
+      expect(unpaidRes.statusCode).toBe(200);
+      expect((unpaidRes.body as { ignored?: boolean }).ignored).toBe(true);
+      expect(mockSupabaseRpc).not.toHaveBeenCalled();
+
+      // Expanderade Stripe-objekt { id: 'cus_exp_1' } + { id: 'sub_exp_1' } + no_payment_required (14 dagars trial) fungerar
+      mockStripeSubscriptionsList.mockResolvedValueOnce({ data: [{ id: 'sub_exp_1', status: 'trialing' }] });
+      mockSupabaseRpc.mockResolvedValueOnce({ data: { processed: true, duplicate: false, final_status: 'active' }, error: null });
+
+      const expandedReq = createSignedWebhookReq(
+        {
+          id: 'evt_exp_1',
+          type: 'checkout.session.completed',
+          created: 1700000601,
+          data: {
+            object: {
+              mode: 'subscription',
+              payment_status: 'no_payment_required',
+              client_reference_id: HH_ID,
+              customer: { id: 'cus_exp_1' },
+              subscription: { id: 'sub_exp_1' },
+            },
+          },
+        },
+        WEBHOOK_SECRET
+      );
+      const expandedRes = createMockRes();
+      await handler(expandedReq as unknown as IncomingMessage, expandedRes as unknown as ServerResponse);
+      expect(expandedRes.statusCode).toBe(200);
+      expect(mockStripeSubscriptionsList).toHaveBeenCalledWith({
+        customer: 'cus_exp_1',
+        status: 'all',
+        limit: 100,
+      });
+      expect(mockSupabaseRpc).toHaveBeenCalledWith(
+        'process_stripe_webhook_event',
+        expect.objectContaining({
+          p_customer_id: 'cus_exp_1',
+          p_subscription_id: 'sub_exp_1',
+          p_target_status: 'active',
+        })
       );
     });
   });

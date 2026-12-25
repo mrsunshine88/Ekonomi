@@ -33,6 +33,19 @@ async function setupStage2Db() {
   return db;
 }
 
+async function runAsServiceRole<T>(db: Awaited<ReturnType<typeof createIsolatedPostgres>>, fn: () => Promise<T>): Promise<T> {
+  await db.exec('BEGIN');
+  try {
+    await db.exec('SET LOCAL ROLE service_role');
+    const result = await fn();
+    await db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    await db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
 describe('Etapp 2 – Isolerad PostgreSQL Stripe-transaktionsidempotens, lås & VIP-skydd (SE-002, SE-008, SE-102, SE-103)', () => {
   it('Scenario 1: Samtidiga identiska webhook-leveranser med samma event_id ger exakt 1 uppdatering och exakt 1 premium_complete', async () => {
     const db = await setupStage2Db();
@@ -208,9 +221,73 @@ describe('Etapp 2 – Isolerad PostgreSQL Stripe-transaktionsidempotens, lås & 
     await db.close();
   });
 
-  it('Säkerhet: authenticated och anon får INTE anropa Stripe webhook/lock-RPC:er eller läsa stripe_webhook_events', async () => {
+  it('Säkerhet & produktionsdrift: service_role får köra alla Stripe-RPC:er + hanterar NULL household_id, okänt hushåll och raderad användare utan 55000/23503-krasch', async () => {
     const db = await setupStage2Db();
 
+    // 1. Verifiera att service_role (ej superuser) har full körbehörighet på lås- och webhook-RPC:er + stripe_webhook_events
+    const lockOk = await runAsServiceRole(db, async () => {
+      const r = await db.query<{ acquire_household_checkout_lock: { ok: boolean } }>(
+        `SELECT public.acquire_household_checkout_lock($1::uuid, 30)`,
+        [HH_FREE]
+      );
+      await db.query(`SELECT public.release_household_checkout_lock($1::uuid, NULL)`, [HH_FREE]);
+      return r.rows[0].acquire_household_checkout_lock.ok;
+    });
+    expect(lockOk).toBe(true);
+
+    // 2. p_household_id = NULL -> matchar via stripe_customer_id (som alla subscription/invoice webhooks gör!)
+    const custLookupRes = await runAsServiceRole(db, async () => {
+      const r = await db.query<{ process_stripe_webhook_event: { processed: boolean; household_id: string; final_status: string } }>(
+        `SELECT public.process_stripe_webhook_event($1, $2, $3, NULL, $4, $5, $6, NULL, NULL)`,
+        ['evt_null_hh_1', 'customer.subscription.deleted', 1700000400, 'cus_active_123', 'sub_old', 'canceled']
+      );
+      return r.rows[0].process_stripe_webhook_event;
+    });
+    expect(custLookupRes).toMatchObject({
+      processed: true,
+      household_id: HH_ACTIVE,
+      final_status: 'canceled',
+    });
+
+    // 3. Både p_household_id och p_customer_id NULL -> kraschar inte med 55000
+    const bothNullRes = await runAsServiceRole(db, async () => {
+      const r = await db.query<{ process_stripe_webhook_event: { processed: boolean; household_id: string | null } }>(
+        `SELECT public.process_stripe_webhook_event($1, $2, $3, NULL, NULL, NULL, 'past_due', NULL, NULL)`,
+        ['evt_both_null_1', 'invoice.payment_failed', 1700000401]
+      );
+      return r.rows[0].process_stripe_webhook_event;
+    });
+    expect(bothNullRes).toMatchObject({ processed: true, household_id: null });
+
+    // 4. Raderat/obefintligt p_household_id -> inget FK-fel 23503 på stripe_webhook_events
+    const ghostHhRes = await runAsServiceRole(db, async () => {
+      const r = await db.query<{ process_stripe_webhook_event: { processed: boolean; household_id: string | null } }>(
+        `SELECT public.process_stripe_webhook_event($1, $2, $3, $4::uuid, $5, $6, 'active', NULL, NULL)`,
+        ['evt_ghost_hh_1', 'checkout.session.completed', 1700000402, '99999999-9999-4999-8999-999999999999', 'cus_ghost', 'sub_ghost']
+      );
+      return r.rows[0].process_stripe_webhook_event;
+    });
+    expect(ghostHhRes).toMatchObject({ processed: true, household_id: null });
+
+    // 5. Raderad/obefintlig p_user_id vid checkout.session.completed -> inget FK-fel på funnel_events, hushållet aktiveras!
+    const deletedUserRes = await runAsServiceRole(db, async () => {
+      const r = await db.query<{ process_stripe_webhook_event: { processed: boolean; final_status: string } }>(
+        `SELECT public.process_stripe_webhook_event($1, $2, $3, $4::uuid, $5, $6, 'active', 'funnel-del-user', $7::uuid)`,
+        ['evt_del_user_1', 'checkout.session.completed', 1700000403, HH_FREE, 'cus_free_now_active', 'sub_free_1', '88888888-8888-4888-8888-888888888888']
+      );
+      return r.rows[0].process_stripe_webhook_event;
+    });
+    expect(deletedUserRes).toMatchObject({ processed: true, final_status: 'active' });
+
+    const funnelRow = await runAsServiceRole(db, async () => {
+      const r = await db.query<{ session_id: string; user_id: string | null }>(
+        `SELECT session_id, user_id FROM public.funnel_events WHERE session_id = 'funnel-del-user'`
+      );
+      return r.rows[0];
+    });
+    expect(funnelRow).toEqual({ session_id: 'funnel-del-user', user_id: null });
+
+    // 6. Negativt: authenticated och anon nekas fortfarande
     await expect(
       runAsUser(db, { userId: USER_1, email: 'buyer@example.test' }, async () => {
         await db.query(`SELECT * FROM public.stripe_webhook_events`);

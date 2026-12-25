@@ -7,6 +7,8 @@ import {
   mapStripeSubscriptionStatus,
   resolveAuthoritativeStatusFromSubscriptions,
   sanitizeFunnelSessionId,
+  extractStripeId,
+  isEligibleSubscriptionCheckout,
   getFallbackStatusForWebhookEvent,
 } from '../_stripeHelpers.js';
 
@@ -140,8 +142,27 @@ describe('api/_stripeHelpers.js – komplett säkerhets- & mutationssvit', () =>
     expect(sanitizeFunnelSessionId(123)).toBeNull();
   });
 
+  it('extractStripeId och isEligibleSubscriptionCheckout hanterar strängar, expanderade objekt och checkout-lägen', () => {
+    expect(extractStripeId('  cus_123  ')).toBe('cus_123');
+    expect(extractStripeId('   ')).toBeNull();
+    expect(extractStripeId({ id: '  sub_456  ' })).toBe('sub_456');
+    expect(extractStripeId({ id: '   ' })).toBeNull();
+    expect(extractStripeId({ id: 123 })).toBeNull();
+    expect(extractStripeId(null)).toBeNull();
+    expect(extractStripeId(42)).toBeNull();
+
+    expect(isEligibleSubscriptionCheckout(null)).toBe(false);
+    expect(isEligibleSubscriptionCheckout('bad')).toBe(false);
+    expect(isEligibleSubscriptionCheckout({ mode: 'payment', payment_status: 'paid' })).toBe(false);
+    expect(isEligibleSubscriptionCheckout({ mode: 'subscription', payment_status: 'unpaid' })).toBe(false);
+    expect(isEligibleSubscriptionCheckout({ mode: 'subscription', payment_status: 'paid' })).toBe(true);
+    expect(isEligibleSubscriptionCheckout({ mode: 'subscription', payment_status: 'no_payment_required' })).toBe(true);
+    expect(isEligibleSubscriptionCheckout({})).toBe(true);
+  });
+
   it('getFallbackStatusForWebhookEvent returnerar rätt fallback för samtliga stödda event', () => {
-    expect(getFallbackStatusForWebhookEvent('checkout.session.completed', {})).toBe('active');
+    expect(getFallbackStatusForWebhookEvent('checkout.session.completed', { mode: 'subscription', payment_status: 'paid' })).toBe('active');
+    expect(getFallbackStatusForWebhookEvent('checkout.session.completed', { mode: 'subscription', payment_status: 'unpaid' })).toBeNull();
     expect(getFallbackStatusForWebhookEvent('invoice.payment_succeeded', {})).toBe('active');
     expect(getFallbackStatusForWebhookEvent('invoice.payment_failed', {})).toBe('past_due');
     expect(getFallbackStatusForWebhookEvent('customer.subscription.deleted', {})).toBe('canceled');
