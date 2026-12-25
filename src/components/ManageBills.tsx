@@ -381,8 +381,10 @@ export default function ManageBills({ readOnly }: Props) {
         const savedOk = await saveIncome(incomeData);
         if (savedOk) addedCount++;
         
-        if (householdId && !isDemoMode && row.shouldLearnRule !== false) {
-          const existingRule = workingRules.find(r => r.search_string === row.normalizedDescription && !r.is_bill);
+        if (savedOk && householdId && !isDemoMode && row.shouldLearnRule !== false) {
+          const existingRule = workingRules.find(
+            r => r.household_id === householdId && r.rule_type === 'USER' && r.search_string === row.normalizedDescription && !r.is_bill
+          );
           if (existingRule) {
             const nextCount = existingRule.usage_count + 1;
             const { error: ruleErr } = await supabase.from('household_import_rules')
@@ -482,8 +484,10 @@ export default function ManageBills({ readOnly }: Props) {
           const savedOk = await onAddBill(billData);
           if (savedOk) addedCount++;
           
-          if (householdId && !isDemoMode && row.shouldLearnRule !== false) {
-            const existingRule = workingRules.find(r => r.search_string === row.normalizedDescription && r.is_bill);
+          if (savedOk && householdId && !isDemoMode && row.shouldLearnRule !== false) {
+            const existingRule = workingRules.find(
+              r => r.household_id === householdId && r.rule_type === 'USER' && r.search_string === row.normalizedDescription && r.is_bill
+            );
             if (existingRule) {
               const nextCount = existingRule.usage_count + 1;
               const { error: ruleErr } = await supabase.from('household_import_rules')

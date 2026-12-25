@@ -144,6 +144,17 @@ export default function MyPages() {
       const { error: hhErr } = await supabase.from('households').insert([{ id: newHouseholdId, created_by: user.id }]);
       if (hhErr) throw hhErr;
 
+      // 1. Link profile to the new household FIRST (and clear stale person_account_id) so accounts RLS passes (SE-066)
+      const { error: profErr } = await supabase.from('profiles').upsert([{
+        id: user.id,
+        email: user.email,
+        household_id: newHouseholdId,
+        role: 'owner',
+        person_account_id: null
+      }]);
+      if (profErr) throw profErr;
+
+      // 2. Insert default accounts now that user_in_household(newHouseholdId) is true
       const newSharedAccId = crypto.randomUUID();
       const newPersonAccId = crypto.randomUUID();
       const defaultPersonName = (user.email || '').split('@')[0] || 'Mitt konto';
@@ -152,15 +163,12 @@ export default function MyPages() {
         { id: newPersonAccId, household_id: newHouseholdId, name: defaultPersonName, type: 'person', transfer_method: 'swish' }
       ]);
       if (accErr) throw accErr;
-      
-      const { error } = await supabase.from('profiles').upsert([{
-        id: user.id,
-        email: user.email,
-        household_id: newHouseholdId,
-        role: 'owner',
-        person_account_id: newPersonAccId
-      }]);
-      if (error) throw error;
+
+      // 3. Link profile to the newly created person account
+      const { error: linkErr } = await supabase.from('profiles')
+        .update({ person_account_id: newPersonAccId })
+        .eq('id', user.id);
+      if (linkErr) throw linkErr;
       
       await refreshHousehold();
       setMsg('✅ Molnsynk och delning aktiverat!');

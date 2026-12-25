@@ -65,4 +65,107 @@ describe('Stage 5 DB Migration 005 — Push Subscription Deduplication (SE-053)'
       await db.close();
     }
   });
+
+  it('SE-066 & SE-045: enforces accounts RLS order on household creation and owner/self-only RLS on user_incomes', async () => {
+    const db = await createIsolatedPostgres();
+    try {
+      await db.exec(CORE_SCHEMA_SQL);
+      await db.exec(readFileSync(MIGRATION_005_PATH, 'utf8'));
+      // Run 2x idempotently
+      await db.exec(readFileSync(MIGRATION_005_PATH, 'utf8'));
+
+      // Enable real production-like RLS on households insert & accounts
+      await db.exec(`
+        ALTER TABLE public.accounts ENABLE ROW LEVEL SECURITY;
+        DROP POLICY IF EXISTS "accounts_household_access" ON public.accounts;
+        CREATE POLICY "accounts_household_access" ON public.accounts
+          FOR ALL TO authenticated
+          USING (public.user_in_household(household_id))
+          WITH CHECK (public.user_in_household(household_id));
+
+        DROP POLICY IF EXISTS "households_authenticated_insert" ON public.households;
+        CREATE POLICY "households_authenticated_insert" ON public.households
+          FOR INSERT TO authenticated
+          WITH CHECK (true);
+      `);
+
+      const ownerA = '11111111-1111-4111-8111-111111111111';
+      const memberA = '22222222-2222-4222-8222-222222222222';
+      const ownerB = '33333333-3333-4333-8333-333333333333';
+      const hhA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const hhB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      const newHh = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+
+      await db.exec(`
+        INSERT INTO auth.users (id, email) VALUES
+          ('${ownerA}', 'ownerA@example.test'),
+          ('${memberA}', 'memberA@example.test'),
+          ('${ownerB}', 'ownerB@example.test');
+        INSERT INTO public.households (id, stripe_status) VALUES
+          ('${hhA}', 'active'),
+          ('${hhB}', 'active');
+        INSERT INTO public.profiles (id, email, household_id, role) VALUES
+          ('${ownerA}', 'ownerA@example.test', '${hhA}', 'owner'),
+          ('${memberA}', 'memberA@example.test', '${hhA}', 'member'),
+          ('${ownerB}', 'ownerB@example.test', '${hhB}', 'owner');
+      `);
+
+      // SE-066: Proving accounts.insert BEFORE profiles.household_id fails RLS, while linking profile FIRST succeeds!
+      await expect(
+        runAsUser(db, { userId: memberA, email: 'memberA@example.test' }, async () => {
+          await db.exec(`INSERT INTO public.households (id) VALUES ('${newHh}');`);
+          await db.exec(`INSERT INTO public.accounts (id, household_id, name, type) VALUES ('acc_fail', '${newHh}', 'Gemensamt', 'shared');`);
+        })
+      ).rejects.toThrow(/row-level security/i);
+
+      await runAsUser(db, { userId: memberA, email: 'memberA@example.test' }, async () => {
+        await db.exec(`INSERT INTO public.households (id) VALUES ('${newHh}');`);
+        await db.exec(`UPDATE public.profiles SET household_id = '${newHh}', role = 'owner', person_account_id = NULL WHERE id = '${memberA}';`);
+        await db.exec(`
+          INSERT INTO public.accounts (id, household_id, name, type) VALUES
+            ('acc_s', '${newHh}', 'Gemensamt konto', 'shared'),
+            ('acc_p', '${newHh}', 'memberA', 'person');
+        `);
+        await db.exec(`UPDATE public.profiles SET person_account_id = 'acc_p' WHERE id = '${memberA}';`);
+      });
+
+      const movedProfile = await db.query<{ household_id: string; person_account_id: string }>(
+        `SELECT household_id::text, person_account_id FROM public.profiles WHERE id = '${memberA}'`
+      );
+      expect(movedProfile.rows[0]).toEqual({ household_id: newHh, person_account_id: 'acc_p' });
+
+      // Move memberA back into hhA to test user_incomes RLS (SE-045)
+      await db.exec(`UPDATE public.profiles SET household_id = '${hhA}', role = 'member', person_account_id = NULL WHERE id = '${memberA}';`);
+
+      // Owner A CAN insert income for partner memberA in same household hhA
+      await runAsUser(db, { userId: ownerA, email: 'ownerA@example.test' }, async () => {
+        await db.exec(`
+          INSERT INTO public.user_incomes (household_id, user_id, name, amount, type)
+          VALUES ('${hhA}', '${memberA}', 'Partners Lön', 31000, 'fixed');
+        `);
+      });
+
+      // Member A CANNOT insert income for ownerA (only own incomes allowed for non-owners!)
+      await expect(
+        runAsUser(db, { userId: memberA, email: 'memberA@example.test' }, async () => {
+          await db.exec(`
+            INSERT INTO public.user_incomes (household_id, user_id, name, amount, type)
+            VALUES ('${hhA}', '${ownerA}', 'Fusk', 99999, 'fixed');
+          `);
+        })
+      ).rejects.toThrow(/row-level security/i);
+
+      // Owner A CANNOT insert income for outsider ownerB in hhB
+      await expect(
+        runAsUser(db, { userId: ownerA, email: 'ownerA@example.test' }, async () => {
+          await db.exec(`
+            INSERT INTO public.user_incomes (household_id, user_id, name, amount, type)
+            VALUES ('${hhA}', '${ownerB}', 'Cross-HH', 1000, 'fixed');
+          `);
+        })
+      ).rejects.toThrow(/row-level security/i);
+    } finally {
+      await db.close();
+    }
+  });
 });

@@ -331,26 +331,27 @@ export const useStore = create<StoreState>((set, get) => ({
         stripeStatus: resolvedStripeStatus,
         paywallActive: resolvedPaywallActive,
         accounts: Array.isArray(accounts)
-          ? accounts.map(a => ({ id: a.id, name: a.name, type: a.type, transferMethod: a.transfer_method }))
+          ? accounts.map(a => ({ id: a.id, name: a.name, type: a.type, transferMethod: a.transfer_method ?? undefined }))
           : DEFAULT_ACCOUNTS,
         bills: Array.isArray(bills) ? bills.map(b => ({
-          id: b.id, name: b.name, accountId: b.account_id, splitType: b.split_type, customSplit: b.custom_split,
-          defaultAmount: Number(b.default_amount), interval: b.interval, customMonths: b.custom_months,
-          warnIfZero: b.warn_if_zero, isLoan: b.is_loan, totalDebt: b.total_debt ? Number(b.total_debt) : undefined,
-          fixedFee: b.fixed_fee ? Number(b.fixed_fee) : 0,
-          isArchived: b.is_archived, isAutoTransfer: b.is_auto_transfer || undefined, startMonth: b.start_month, endMonth: b.end_month
+          id: b.id, name: b.name, accountId: b.account_id, splitType: b.split_type, customSplit: b.custom_split ?? undefined,
+          defaultAmount: Number(b.default_amount), interval: b.interval, customMonths: b.custom_months ?? undefined,
+          warnIfZero: b.warn_if_zero, isLoan: b.is_loan, totalDebt: b.total_debt != null ? Number(b.total_debt) : undefined,
+          fixedFee: b.fixed_fee != null ? Number(b.fixed_fee) : 0,
+          isArchived: b.is_archived, isAutoTransfer: b.is_auto_transfer || undefined,
+          startMonth: b.start_month ?? undefined, endMonth: b.end_month ?? undefined
         })) : [],
         months: preservedMonths,
         privateBills: Array.isArray(privateBills) ? privateBills.map(b => ({
           id: b.id, userId: b.user_id, name: b.name, defaultAmount: Number(b.default_amount),
-          interval: b.interval, customMonths: b.custom_months, warnIfZero: b.warn_if_zero,
-          isShared: b.is_shared, isLoan: b.is_loan, totalDebt: b.total_debt ? Number(b.total_debt) : undefined,
-          fixedFee: b.fixed_fee ? Number(b.fixed_fee) : 0,
-          isArchived: b.is_archived, startMonth: b.start_month, endMonth: b.end_month
+          interval: b.interval, customMonths: b.custom_months ?? undefined, warnIfZero: b.warn_if_zero,
+          isShared: b.is_shared, isLoan: b.is_loan, totalDebt: b.total_debt != null ? Number(b.total_debt) : undefined,
+          fixedFee: b.fixed_fee != null ? Number(b.fixed_fee) : 0,
+          isArchived: b.is_archived, startMonth: b.start_month ?? undefined, endMonth: b.end_month ?? undefined
         })) : [],
         privateMonths: preservedPrivateMonths,
         householdProfiles: !profilesError && Array.isArray(profiles) ? profiles.map(p => ({
-          id: p.id, email: p.email, role: p.role, share_private_economy: p.share_private_economy, person_account_id: p.person_account_id
+          id: p.id, email: p.email, role: p.role, share_private_economy: p.share_private_economy, person_account_id: p.person_account_id ?? undefined
         })) : (prevState.householdProfiles || []),
         settings: settingsError
           ? prevState.settings
@@ -363,7 +364,7 @@ export const useStore = create<StoreState>((set, get) => ({
               showTopTotal: settings.show_top_total,
               showPrivateTopTotal: settings.show_private_top_total
             } : { showSummary: true },
-        incomes: Array.isArray(incomesData) ? incomesData.map((i: { id: string, user_id: string, name: string, amount: string | number, type: 'fixed' | 'variable', pay_date?: string, include_in_proportional_split?: boolean }) => ({ id: i.id, userId: i.user_id, name: i.name, amount: Number(i.amount), type: i.type, payDate: i.pay_date, includeInProportionalSplit: i.include_in_proportional_split !== false })) : []
+        incomes: Array.isArray(incomesData) ? incomesData.map((i: { id: string, user_id: string, name: string, amount: string | number, type: 'fixed' | 'variable', pay_date?: string | null, include_in_proportional_split?: boolean }) => ({ id: i.id, userId: i.user_id, name: i.name, amount: Number(i.amount), type: i.type, payDate: i.pay_date ?? undefined, includeInProportionalSplit: i.include_in_proportional_split !== false })) : []
       };
 
       if (Array.isArray(monthBillAmounts)) {

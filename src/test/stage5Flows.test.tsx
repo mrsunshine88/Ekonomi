@@ -30,6 +30,9 @@ vi.mock('../supabase', () => {
     };
     builder.select = vi.fn(() => builder);
     builder.eq = vi.fn(() => builder);
+    builder.gte = vi.fn(() => builder);
+    builder.lte = vi.fn(() => builder);
+    builder.limit = vi.fn(() => builder);
     builder.order = vi.fn(() => builder);
     builder.contains = vi.fn(() => builder);
     builder.single = vi.fn(() => resolveTable());
@@ -472,7 +475,7 @@ describe('Stage 5 Flows — Onboarding, Bills, BankImport, SetupWizard & MyPages
       expect(screen.getByText(/Kunde inte spara påminnelsedatum/i)).toBeInTheDocument();
     });
 
-    // Creating a new household creates default accounts & links person_account_id
+    // Creating a new household MUST link profiles.household_id BEFORE inserting accounts (RLS order - SE-066), then link person_account_id
     Object.defineProperty(globalThis.navigator, 'onLine', { value: true, configurable: true });
     cleanup();
     mockAuthHouseholdId = null;
@@ -481,10 +484,136 @@ describe('Stage 5 Flows — Onboarding, Bills, BankImport, SetupWizard & MyPages
     fireEvent.click(screen.getByRole('button', { name: /🏠 Hushåll/i }));
     fireEvent.click(screen.getByRole('button', { name: /Aktivera molnsynk/i }));
     await waitFor(() => {
-      expect(tableCalls.some(c => c.table === 'accounts' && c.op === 'insert')).toBe(true);
+      expect(tableCalls.some(c => c.table === 'profiles' && c.op === 'update')).toBe(true);
     });
-    const profUpsert = tableCalls.find(c => c.table === 'profiles' && c.op === 'upsert');
-    expect((profUpsert!.payload as Array<{ person_account_id?: string }>)[0].person_account_id).toBeTruthy();
+    const hhInsertIdx = tableCalls.findIndex(c => c.table === 'households' && c.op === 'insert');
+    const profUpsertIdx = tableCalls.findIndex(c => c.table === 'profiles' && c.op === 'upsert');
+    const accInsertIdx = tableCalls.findIndex(c => c.table === 'accounts' && c.op === 'insert');
+    const profUpdateIdx = tableCalls.findIndex(c => c.table === 'profiles' && c.op === 'update');
+    expect(hhInsertIdx).toBeGreaterThanOrEqual(0);
+    expect(profUpsertIdx).toBeGreaterThan(hhInsertIdx);
+    expect(accInsertIdx).toBeGreaterThan(profUpsertIdx);
+    expect(profUpdateIdx).toBeGreaterThan(accInsertIdx);
+    expect((tableCalls[profUpsertIdx].payload as Array<{ person_account_id: unknown }>)[0].person_account_id).toBeNull();
+    expect((tableCalls[profUpdateIdx].payload as { person_account_id?: string }).person_account_id).toBeTruthy();
+  });
+
+  it('SE-039, SE-042, SE-043 (Defect #1): loadCloud normalizes PostgreSQL NULL columns to undefined so Stoppa passes Zod validation', async () => {
+    mockTableResponses['accounts'] = {
+      data: [{ id: 'acc_shared', name: 'Huskonto', type: 'shared', transfer_method: null }],
+      error: null
+    };
+    mockTableResponses['bills'] = {
+      data: [{
+        id: 'b_nulls',
+        name: 'Historisk Hyra',
+        account_id: 'acc_shared',
+        split_type: 'equal',
+        custom_split: null,
+        default_amount: 8500,
+        interval: 'all',
+        custom_months: null,
+        warn_if_zero: false,
+        is_loan: false,
+        total_debt: null,
+        fixed_fee: null,
+        is_archived: false,
+        is_auto_transfer: null,
+        start_month: null,
+        end_month: null
+      }],
+      error: null
+    };
+    mockTableResponses['private_bills'] = {
+      data: [{
+        id: 'pb_nulls',
+        user_id: 'user_anna',
+        name: 'Privat Gym',
+        default_amount: 399,
+        interval: 'all',
+        custom_months: null,
+        warn_if_zero: false,
+        is_shared: false,
+        is_loan: false,
+        total_debt: null,
+        fixed_fee: null,
+        is_archived: false,
+        start_month: null,
+        end_month: null
+      }],
+      error: null
+    };
+    mockTableResponses['households'] = { data: { stripe_status: 'active' }, error: null };
+    mockTableResponses['global_settings'] = { data: { value: 'false' }, error: null };
+
+    useStore.getState().initCloud('hh_test', 'user_anna');
+    await waitFor(() => {
+      expect(useStore.getState().state.bills.some(b => b.id === 'b_nulls')).toBe(true);
+    });
+
+    const hydrated = useStore.getState().state.bills.find(b => b.id === 'b_nulls')!;
+    expect(hydrated.startMonth).toBeUndefined();
+    expect(hydrated.endMonth).toBeUndefined();
+    expect(hydrated.customSplit).toBeUndefined();
+    expect(hydrated.customMonths).toBeUndefined();
+
+    // Render ManageBills and click Stoppa on the cloud-hydrated bill -> MUST succeed without Zod null error!
+    render(<ManageBills />);
+    const stopButtons = screen.getAllByRole('button', { name: /⏹ Stoppa/i });
+    fireEvent.click(stopButtons[0]);
+    fireEvent.click(screen.getByRole('button', { name: /^Stoppa räkning$/i }));
+
+    await waitFor(() => {
+      expect(tableCalls.some(c => c.table === 'bills' && c.op === 'update')).toBe(true);
+    });
+    const stoppedBill = useStore.getState().state.bills.find(b => b.id === 'b_nulls')!;
+    expect(stoppedBill.endMonth).toMatch(/^\d{4}-\d{2}$/);
+  });
+
+  it('SE-045 (Defect #3): handleConfirmBankImport ignores global SYSTEM rules when learning household USER rules and gates learning on savedOk', async () => {
+    const state = createBaseFixture({ bills: [] });
+    useStore.setState({ isDemoMode: false, householdId: 'hh_test', userId: 'user_anna', state });
+
+    // Seed global SYSTEM rule (household_id: null) + user profile household_id
+    mockTableResponses['household_import_rules'] = {
+      data: [{
+        id: 'sys_rule_netflix',
+        household_id: null,
+        search_string: 'NETFLIX',
+        target_id: null,
+        rule_target_type: 'SYSTEM',
+        is_bill: true,
+        rule_type: 'SYSTEM',
+        usage_count: 100,
+        matched_examples: [],
+        last_seen_at: '2026-01-01T00:00:00Z'
+      }],
+      error: null
+    };
+    mockTableResponses['profiles'] = { data: { household_id: 'hh_test' }, error: null };
+
+    // Build an in-memory CSV file with 2 identical NETFLIX rows
+    const csvContent = 'Datum,Beskrivning,Belopp\n2026-04-01,NETFLIX.COM,-169.00\n2026-04-15,NETFLIX.COM,-169.00\n';
+    const file = new File([csvContent], 'bank.csv', { type: 'text/csv' });
+
+    render(<ManageBills />);
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(fileInput, { target: { files: [file] } });
+
+    // Wait for BankImportModal to appear and click confirm
+    const confirmBtn = await screen.findByRole('button', { name: /Importera valda \(2 st\)/i });
+    tableCalls.length = 0;
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => {
+      const ruleInserts = tableCalls.filter(c => c.table === 'household_import_rules' && c.op === 'insert');
+      const ruleUpdates = tableCalls.filter(c => c.table === 'household_import_rules' && c.op === 'update');
+      // 1st row inserts a NEW household USER rule (never updates global SYSTEM rule!); 2nd row updates the newly cached USER rule!
+      expect(ruleInserts).toHaveLength(1);
+      expect((ruleInserts[0].payload as Record<string, unknown>).household_id).toBe('hh_test');
+      expect((ruleInserts[0].payload as Record<string, unknown>).rule_type).toBe('USER');
+      expect(ruleUpdates).toHaveLength(1);
+    });
   });
 
   it('SE-049: SetupWizard resets loadingMsg and reuses createdHouseholdId idempotently on checkout retry', async () => {
