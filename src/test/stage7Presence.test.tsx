@@ -6,18 +6,18 @@ import React from 'react';
 const {
   useAuthMock,
   removeChannelMock,
-  trackMock,
+  rpcMock,
   presenceChannel,
 } = vi.hoisted(() => {
-  const trackMock = vi.fn();
+  const rpcMock = vi.fn();
   const removeChannelMock = vi.fn();
   const useAuthMock = vi.fn();
   const presenceChannel = {
-    topic: 'realtime:live-presence',
+    topic: 'realtime:admin-presence-watch',
     state: 'joined',
     on: vi.fn(),
     subscribe: vi.fn(),
-    track: trackMock,
+    track: vi.fn(),
     unsubscribe: vi.fn(),
     presenceState: vi.fn(() => ({})),
   };
@@ -26,7 +26,7 @@ const {
     if (cb) cb('SUBSCRIBED');
     return presenceChannel;
   });
-  return { useAuthMock, removeChannelMock, trackMock, presenceChannel };
+  return { useAuthMock, removeChannelMock, rpcMock, presenceChannel };
 });
 
 vi.mock('../AuthContext', () => ({
@@ -45,7 +45,7 @@ vi.mock('../supabase', () => {
   return {
     supabase: {
       from: vi.fn(() => chain),
-      rpc: vi.fn().mockResolvedValue({ data: null, error: null }),
+      rpc: rpcMock,
       channel: vi.fn(() => presenceChannel),
       getChannels: vi.fn(() => [presenceChannel]),
       removeChannel: removeChannelMock,
@@ -69,11 +69,12 @@ vi.mock('../components/Footer', () => ({ default: () => null }));
 import App from '../App';
 import { useStore } from '../store';
 
-describe('Stage 7 Presence Cleanup & TOKEN_REFRESHED Stability (SE-084)', () => {
+describe('Stage 7 & RC5 Presence Cleanup & TOKEN_REFRESHED Stability (SE-084, SE-113)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
     sessionStorage.clear();
+    rpcMock.mockResolvedValue({ data: [], error: null });
     useStore.setState((s) => ({
       ...s,
       isDemoMode: false,
@@ -87,9 +88,10 @@ describe('Stage 7 Presence Cleanup & TOKEN_REFRESHED Stability (SE-084)', () => 
     cleanup();
   });
 
-  it('SE-084: calls supabase.removeChannel on unmount (no leak) and keeps page_entered_at stable across TOKEN_REFRESHED (new user object ref, same user.id)', async () => {
+  it('SE-084 & SE-113: keeps presence stable across TOKEN_REFRESHED (new user ref, same user.id), cleans up session on unmount, and removes admin realtime channel via supabase.removeChannel', async () => {
     const baseAuth = {
-      user: { id: 'u-1', email: 'user@example.com' },
+      user: { id: 'admin-1', email: 'apersson508@gmail.com' },
+      session: { access_token: 'tok-1' },
       householdId: 'hh-1',
       setupStatus: 'subscriber',
       loading: false,
@@ -98,7 +100,7 @@ describe('Stage 7 Presence Cleanup & TOKEN_REFRESHED Stability (SE-084)', () => 
       isRetryingProfile: false,
       retryAuthBootstrap: vi.fn(),
       isRecoveringPassword: false,
-      isAdmin: false,
+      isAdmin: true,
       isChatAgent: false,
       tosAccepted: true,
       isNewlyConfirmed: false,
@@ -109,23 +111,30 @@ describe('Stage 7 Presence Cleanup & TOKEN_REFRESHED Stability (SE-084)', () => 
 
     const { rerender, unmount } = render(<App />);
 
-    const initialTrackCount = trackMock.mock.calls.length;
-    expect(initialTrackCount).toBeGreaterThanOrEqual(1);
+    const initialUpsertCalls = rpcMock.mock.calls.filter(([fn]) => fn === 'upsert_user_presence').length;
+    expect(initialUpsertCalls).toBe(1);
 
-    // Simulate TOKEN_REFRESHED: brand new user object reference, identical user.id
+    // Simulate TOKEN_REFRESHED: brand new user & session object refs, identical user.id
     useAuthMock.mockReturnValue({
       ...baseAuth,
-      user: { id: 'u-1', email: 'user@example.com' },
+      user: { id: 'admin-1', email: 'apersson508@gmail.com' },
+      session: { access_token: 'tok-2' },
     });
     await act(async () => {
       rerender(<App />);
     });
 
-    // Must NOT re-track or reset page_entered_at!
-    expect(trackMock.mock.calls.length).toBe(initialTrackCount);
+    // Must NOT re-upsert or churn channel on TOKEN_REFRESHED!
+    const afterRefreshUpserts = rpcMock.mock.calls.filter(([fn]) => fn === 'upsert_user_presence').length;
+    expect(afterRefreshUpserts).toBe(initialUpsertCalls);
+    expect(removeChannelMock).not.toHaveBeenCalled();
 
-    // Unmount must call supabase.removeChannel(presenceChannel) rather than leaking via channel.unsubscribe()
+    // Unmount must call remove_user_presence AND supabase.removeChannel(presenceChannel)
     unmount();
+    expect(rpcMock).toHaveBeenCalledWith(
+      'remove_user_presence',
+      expect.objectContaining({ p_session_id: expect.any(String) })
+    );
     expect(removeChannelMock).toHaveBeenCalledWith(presenceChannel);
     expect(presenceChannel.unsubscribe).not.toHaveBeenCalled();
   });

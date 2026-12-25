@@ -26,9 +26,15 @@ import SupportView from './components/SupportView';
 import LoginScreen from './components/Auth/LoginScreen';
 import DemoBanner from './components/DemoBanner';
 import { trackFunnelEvent } from './hooks/useFunnelTracker';
+import {
+  PRESENCE_HEARTBEAT_INTERVAL_MS,
+  evaluateClientPresenceState,
+  sanitizePresencePage,
+  shouldSendPresenceUpdate,
+} from './utils/presenceHelpers';
 
 function App() {
-  const { user, householdId, setupStatus, loading, authStatus, profileError, isRetryingProfile, retryAuthBootstrap, isRecoveringPassword, isAdmin, isChatAgent, tosAccepted, isNewlyConfirmed, setIsNewlyConfirmed, profileLoaded } = useAuth();
+  const { user, session, householdId, setupStatus, loading, authStatus, profileError, isRetryingProfile, retryAuthBootstrap, isRecoveringPassword, isAdmin, isChatAgent, tosAccepted, isNewlyConfirmed, setIsNewlyConfirmed, profileLoaded } = useAuth();
   const [dismissedAuthTimeout, setDismissedAuthTimeout] = useState(false);
   const initCloud = useStore(s => s.initCloud);
   const state = useStore(s => s.state);
@@ -162,10 +168,31 @@ function App() {
     }
   }, []);
 
-  // ─── Supabase Realtime Presence ─────────────────────────────────────────
+  // ─── Härdad per-session närvaro (RC5 / SE-113) ──────────────────────────
+  // Skriver endast egen fliks/enhets status via SECURITY DEFINER-RPC (allowlistad
+  // vy, 0 känslig data). Vanliga användare läser ALDRIG andra användares närvaro.
+  const accessTokenRef = useRef<string | null>(null);
+  const currentPresencePageRef = useRef<string>('/');
+
   useEffect(() => {
-    // 🔒 MILITÄR SÄKERHET: Endast inloggade användare med färdig auth ansluter till Realtime
-    if (isDemoMode || !user || authStatus !== 'ready') return;
+    accessTokenRef.current = session?.access_token ?? null;
+  }, [session?.access_token]);
+
+  const currentPresencePage = sanitizePresencePage(
+    VIEW_TO_URL[effectiveView as keyof typeof VIEW_TO_URL] || '/'
+  ).page;
+  useEffect(() => {
+    currentPresencePageRef.current = currentPresencePage;
+  }, [currentPresencePage]);
+
+  const presenceSyncRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    const userId = user?.id ?? null;
+    if (isDemoMode || !userId || authStatus !== 'ready') {
+      presenceSyncRef.current = null;
+      return;
+    }
 
     let presenceSessionId = sessionStorage.getItem('presence_session_id');
     if (!presenceSessionId) {
@@ -173,62 +200,233 @@ function App() {
       sessionStorage.setItem('presence_session_id', presenceSessionId);
     }
 
-    const VIEW_LABELS: Record<string, string> = {
-      start: 'Startsidan', month: 'Månadsvy', stats: 'Statistik',
-      manage: 'Hantera Räkningar', mypages: 'Mina Sidor',
-      privat: 'Privat', admin: 'Admin', admin_learning: 'Admin Inlärning', about: 'Om SmartEkonomi'
+    let cancelled = false;
+    let lastInteractionMs = Date.now();
+    let lastSentMs: number | null = null;
+    let lastSentPage: string | null = null;
+    let lastSentStatus: 'active' | 'idle' | null = null;
+    let isRemoved = false;
+    let pageHideSent = false;
+
+    const removeSessionRpc = () => {
+      if (isRemoved) return;
+      isRemoved = true;
+      lastSentMs = null;
+      lastSentPage = null;
+      lastSentStatus = null;
+      Promise.resolve(
+        supabase.rpc('remove_user_presence', { p_session_id: presenceSessionId })
+      ).catch(() => {});
     };
 
-    const channel = supabase
-      .channel('live-presence')
-      .on('presence', { event: 'sync' }, () => {
-        const state = channel.presenceState<import('./store').PresenceEntry>();
-        const entries = Object.values(state).flat();
-        useStore.setState({ presenceSessions: entries });
+    const syncPresence = (forceCheck = false) => {
+      if (cancelled) return;
+      const nowMs = Date.now();
+      const isVisible =
+        typeof document === 'undefined' || document.visibilityState === 'visible';
+      const isOnline =
+        typeof navigator === 'undefined' || navigator.onLine !== false;
+
+      const desired = evaluateClientPresenceState({
+        isVisible,
+        isOnline,
+        nowMs,
+        lastInteractionMs,
       });
 
-    channel.subscribe((status) => {
-      if (status === 'SUBSCRIBED') {
-        channel.track({
-          session_id: presenceSessionId,
-          user_id: user.id,
-          role: isAdmin ? 'admin' : 'user',
-          page: VIEW_TO_URL[effectiveView as keyof typeof VIEW_TO_URL] || '/',
-          page_label: VIEW_LABELS[effectiveView] || effectiveView,
-          page_entered_at: new Date().toISOString(),
-        });
+      if (desired === 'disconnected') {
+        if (isOnline && !isRemoved) {
+          // Övergiven flik (>= 15 min inaktiv): ta bort sessionen direkt så den aldrig
+          // står kvar som online på obestämd tid.
+          removeSessionRpc();
+        }
+        return;
       }
-    });
+
+      // Dold flik / mobil-PWA i bakgrunden: skicka högst EN 'idle'-övergång,
+      // skicka ALDRIG upprepade heartbeats i bakgrunden (så 2-min TTL markerar Offline).
+      if (!isVisible && lastSentStatus === 'idle') {
+        return;
+      }
+
+      const nextPage = currentPresencePageRef.current;
+      if (
+        !forceCheck &&
+        !shouldSendPresenceUpdate({
+          nowMs,
+          lastSentMs,
+          lastSentPage,
+          lastSentStatus,
+          nextPage,
+          nextStatus: desired,
+        })
+      ) {
+        return;
+      }
+
+      isRemoved = false;
+      pageHideSent = false;
+      lastSentMs = nowMs;
+      lastSentPage = nextPage;
+      lastSentStatus = desired;
+      Promise.resolve(
+        supabase.rpc('upsert_user_presence', {
+          p_session_id: presenceSessionId,
+          p_page: nextPage,
+          p_status: desired,
+        })
+      ).catch(() => {});
+    };
+
+    presenceSyncRef.current = () => syncPresence(false);
+
+    const markInteraction = () => {
+      lastInteractionMs = Date.now();
+      syncPresence(false);
+    };
+
+    const handleResumeOrVisibility = () => {
+      const isVisible =
+        typeof document === 'undefined' || document.visibilityState === 'visible';
+      if (isVisible) {
+        lastInteractionMs = Date.now();
+      }
+      syncPresence(false);
+    };
+
+    const handleOnline = () => {
+      lastInteractionMs = Date.now();
+      syncPresence(true);
+    };
+
+    const handleOffline = () => {
+      // Pausa nätverksanrop direkt; 2-min server-TTL markerar sessionen offline om avbrottet består.
+      lastSentMs = null;
+    };
+
+    const handleUnload = () => {
+      if (pageHideSent || isRemoved) return;
+      pageHideSent = true;
+      isRemoved = true;
+      lastSentMs = null;
+      lastSentPage = null;
+      lastSentStatus = null;
+      const token = accessTokenRef.current;
+      const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
+      const supabaseKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+      if (token && supabaseUrl && supabaseKey) {
+        try {
+          void fetch(`${supabaseUrl}/rest/v1/rpc/remove_user_presence`, {
+            method: 'POST',
+            keepalive: true,
+            headers: {
+              'Content-Type': 'application/json',
+              apikey: supabaseKey,
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ p_session_id: presenceSessionId }),
+          }).catch(() => {});
+        } catch {
+          // Ignorera unload-fel
+        }
+      }
+    };
+
+    // Initial närvaroregistrering
+    syncPresence(true);
+
+    const interactionEvents: (keyof WindowEventMap)[] = [
+      'pointerdown',
+      'keydown',
+      'scroll',
+      'touchstart',
+    ];
+    for (const evt of interactionEvents) {
+      window.addEventListener(evt, markInteraction, { passive: true });
+    }
+    document.addEventListener('visibilitychange', handleResumeOrVisibility);
+    window.addEventListener('pageshow', handleResumeOrVisibility);
+    window.addEventListener('focus', handleResumeOrVisibility);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('pagehide', handleUnload);
+    window.addEventListener('beforeunload', handleUnload);
+
+    const heartbeatTimer = setInterval(() => {
+      syncPresence(false);
+    }, PRESENCE_HEARTBEAT_INTERVAL_MS);
 
     return () => {
+      cancelled = true;
+      presenceSyncRef.current = null;
+      clearInterval(heartbeatTimer);
+      for (const evt of interactionEvents) {
+        window.removeEventListener(evt, markInteraction);
+      }
+      document.removeEventListener('visibilitychange', handleResumeOrVisibility);
+      window.removeEventListener('pageshow', handleResumeOrVisibility);
+      window.removeEventListener('focus', handleResumeOrVisibility);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('pagehide', handleUnload);
+      window.removeEventListener('beforeunload', handleUnload);
+      removeSessionRpc();
+    };
+  }, [isDemoMode, user?.id, authStatus]);
+
+  // Uppdatera närvarosida direkt vid vybyte
+  useEffect(() => {
+    if (isDemoMode || !user?.id || authStatus !== 'ready') return;
+    presenceSyncRef.current?.();
+  }, [currentPresencePage, isDemoMode, user?.id, authStatus]);
+
+  // ─── Admin-only Realtime-lyssnare på RLS-skyddad user_presence_sessions ──
+  // Vanliga användare ansluter ALDRIG hit och får alltid tom presenceSessions.
+  useEffect(() => {
+    const userId = user?.id ?? null;
+    if (isDemoMode || !userId || authStatus !== 'ready' || !isAdmin) {
+      useStore.setState({ presenceSessions: [] });
+      return;
+    }
+
+    let cancelled = false;
+    const refreshAdminPresence = async () => {
+      try {
+        const { data, error } = await supabase.rpc('admin_get_live_presence');
+        if (!cancelled && !error && Array.isArray(data)) {
+          useStore.setState({
+            presenceSessions: data as import('./store').PresenceEntry[],
+          });
+        }
+      } catch {
+        // Icke-kritiskt läsfel
+      }
+    };
+
+    void refreshAdminPresence();
+
+    const channel = supabase
+      .channel('admin-presence-watch')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'user_presence_sessions' },
+        () => {
+          void refreshAdminPresence();
+        }
+      )
+      .subscribe();
+
+    const resyncTimer = setInterval(() => {
+      void refreshAdminPresence();
+    }, PRESENCE_HEARTBEAT_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      clearInterval(resyncTimer);
       supabase.removeChannel(channel);
       useStore.setState({ presenceSessions: [] });
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isDemoMode, user?.id, isAdmin, authStatus]);
-
-  // Uppdatera presence-sida när vyn ändras
-  useEffect(() => {
-    // 🔒 MILITÄR SÄKERHET: Endast inloggade användare
-    if (isDemoMode || !user?.id || authStatus !== 'ready') return;
-    const channel = supabase.getChannels().find(c => c.topic === 'realtime:live-presence');
-    if (channel && channel.state === 'joined') {
-      const VIEW_LABELS: Record<string, string> = {
-        start: 'Startsidan', month: 'Månadsvy', stats: 'Statistik',
-        manage: 'Hantera Räkningar', mypages: 'Mina Sidor',
-        privat: 'Privat', admin: 'Admin', admin_learning: 'Admin Inlärning', about: 'Om SmartEkonomi'
-      };
-      channel.track({
-        session_id: sessionStorage.getItem('presence_session_id'),
-        user_id: user.id,
-        role: isAdmin ? 'admin' : 'user',
-        page: VIEW_TO_URL[effectiveView as keyof typeof VIEW_TO_URL] || '/',
-        page_label: VIEW_LABELS[effectiveView] || effectiveView,
-        page_entered_at: new Date().toISOString(),
-      });
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveView, isDemoMode, user?.id, isAdmin, authStatus]);
   // ────────────────────────────────────────────────────────────────────────
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -236,6 +434,18 @@ function App() {
   const navigateTo = (view: ViewType) => {
     setCurrentView(view);
     setMobileMenuOpen(false);
+  };
+
+  const handleSignOut = async () => {
+    try {
+      const sid = sessionStorage.getItem('presence_session_id');
+      if (sid) {
+        await supabase.rpc('remove_user_presence', { p_session_id: sid });
+      }
+    } catch {
+      // Icke-kritisk närvarorensning får aldrig blockera utloggning
+    }
+    await supabase.auth.signOut();
   };
   
   // Defaults to current month YYYY-MM
@@ -321,7 +531,7 @@ function App() {
             ) : (
               <button
                 type="button"
-                onClick={() => supabase.auth.signOut()}
+                onClick={handleSignOut}
                 style={{ padding: '0.7rem 1.25rem', borderRadius: '10px', border: '1px solid var(--border-color, rgba(255,255,255,0.15))', background: 'transparent', color: '#f43f5e', cursor: 'pointer' }}
               >
                 Logga ut
@@ -386,7 +596,7 @@ function App() {
               </button>
               <button
                 type="button"
-                onClick={() => supabase.auth.signOut()}
+                onClick={handleSignOut}
                 style={{ padding: '0.7rem 1.25rem', borderRadius: '10px', border: '1px solid var(--border-color, rgba(255,255,255,0.15))', background: 'transparent', color: '#f43f5e', cursor: 'pointer' }}
               >
                 Logga ut
@@ -492,7 +702,7 @@ function App() {
         <div style={{ marginTop: 'auto', paddingTop: '1rem', borderTop: '1px solid var(--border-color)' }}>
           {user && (
             <button 
-              onClick={() => supabase.auth.signOut()} 
+              onClick={handleSignOut} 
               style={{ width: '100%', padding: '0.8rem', fontSize: '1rem', background: 'transparent', color: '#f43f5e', border: '1px solid #f43f5e', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', transition: 'all 0.2s' }}
             >
               🚪 Logga ut
@@ -544,7 +754,7 @@ function App() {
                 )}
                 <div style={{ height: '1px', background: 'var(--border-color)', margin: '0.5rem 0' }}></div>
                 {user && (
-                  <button onClick={() => supabase.auth.signOut()} className="mobile-menu-item" style={{ color: '#f43f5e' }}>🚪 Logga ut</button>
+                  <button onClick={handleSignOut} className="mobile-menu-item" style={{ color: '#f43f5e' }}>🚪 Logga ut</button>
                 )}
               </div>
             </>

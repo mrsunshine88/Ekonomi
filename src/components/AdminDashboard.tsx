@@ -12,6 +12,10 @@ import {
   validateStripeSecretInputs,
 } from '../adminHelpers';
 import type { AdminUserRow, RawAdminUserRow } from '../adminHelpers';
+import {
+  filterFreshPresenceSessions,
+  resolveUserPresenceStatus,
+} from '../utils/presenceHelpers';
 
 function getErrorMessage(e: unknown): string {
   if (e instanceof Error) return e.message;
@@ -478,25 +482,30 @@ export default function AdminDashboard() {
     };
   }, []);
 
-  // Presence – läses från Zustand (hanteras centralt i App.tsx)
+  // Presence – läses från Zustand (hanteras centralt i App.tsx, endast för admins)
   const presenceSessions = useStore(s => s.presenceSessions) as PresenceEntry[];
   const [now, setNow] = useState(() => Date.now());
 
-  const stuckSessions = useMemo(
-    () => getStuckSessions(presenceSessions, now, AUTHENTICATED_STUCK_THRESHOLDS),
+  const freshPresenceSessions = useMemo(
+    () => filterFreshPresenceSessions(presenceSessions, now),
     [presenceSessions, now]
   );
 
+  const stuckSessions = useMemo(
+    () => getStuckSessions(freshPresenceSessions, now, AUTHENTICATED_STUCK_THRESHOLDS),
+    [freshPresenceSessions, now]
+  );
+
   const uniqueUsers = useMemo(() =>
-    new Set(presenceSessions.map(s => s.user_id)).size
-  , [presenceSessions]);
+    new Set(freshPresenceSessions.map(s => s.user_id)).size
+  , [freshPresenceSessions]);
 
   const pageGroups = useMemo(() =>
-    presenceSessions.reduce<Record<string, number>>((acc, s) => {
+    freshPresenceSessions.reduce<Record<string, number>>((acc, s) => {
       acc[s.page_label] = (acc[s.page_label] || 0) + 1;
       return acc;
     }, {})
-  , [presenceSessions]);
+  , [freshPresenceSessions]);
 
 
   // Dölj meddelanden automatiskt efter 5 sekunder
@@ -1211,15 +1220,18 @@ export default function AdminDashboard() {
 
       {/* ─── LIVE PRESENCE PANEL ────────────────────────────────────── */}
       <div style={{ marginBottom: '2.5rem', padding: '1.5rem', background: 'rgba(16,185,129,0.04)', borderRadius: '12px', border: '1px solid rgba(16,185,129,0.2)' }}>
-        <h3 style={{ margin: '0 0 1.25rem', color: '#fff', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+        <h3 style={{ margin: '0 0 0.5rem', color: '#fff', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
           <span style={{ display: 'inline-block', width: 10, height: 10, borderRadius: '50%', background: '#10b981', boxShadow: '0 0 8px #10b981', animation: 'pulse 2s infinite' }} />
           Live just nu
         </h3>
+        <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '1rem' }}>
+          Uppskattad närvaro via hjärtslag (upp till ~2 min fördröjning vid abrupt avbrott; övergivna flikar rensas automatiskt).
+        </div>
 
         {/* Sammanfattning */}
         <div style={{ display: 'flex', gap: '1rem', marginBottom: '1.25rem', flexWrap: 'wrap' }}>
           <div style={{ flex: 1, minWidth: 120, background: 'rgba(16,185,129,0.1)', borderRadius: '0.75rem', padding: '0.875rem 1rem', textAlign: 'center' }}>
-            <div style={{ fontSize: '1.75rem', fontWeight: 800, color: '#10b981' }}>{presenceSessions.length}</div>
+            <div style={{ fontSize: '1.75rem', fontWeight: 800, color: '#10b981' }}>{freshPresenceSessions.length}</div>
             <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>aktiva sessioner</div>
           </div>
           <div style={{ flex: 1, minWidth: 120, background: 'rgba(99,102,241,0.1)', borderRadius: '0.75rem', padding: '0.875rem 1rem', textAlign: 'center' }}>
@@ -1239,7 +1251,7 @@ export default function AdminDashboard() {
                   <div style={{ flex: 2, height: 6, background: 'rgba(255,255,255,0.06)', borderRadius: 3, overflow: 'hidden' }}>
                     <div style={{
                       height: '100%',
-                      width: `${(count / presenceSessions.length) * 100}%`,
+                      width: `${(count / freshPresenceSessions.length) * 100}%`,
                       background: '#10b981',
                       borderRadius: 3,
                       transition: 'width 0.4s ease'
@@ -1501,8 +1513,24 @@ export default function AdminDashboard() {
             placeholder="🔍 Filtrera på e-post..." 
             value={memberSearch}
             onChange={e => setMemberSearch(e.target.value)}
-            style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'rgba(0,0,0,0.2)', color: '#fff', marginBottom: '1rem', boxSizing: 'border-box' }}
+            style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'rgba(0,0,0,0.2)', color: '#fff', marginBottom: '0.75rem', boxSizing: 'border-box' }}
           />
+          {adminTab === 'users' && (
+            <div
+              data-testid="presence-disclaimer"
+              style={{
+                fontSize: '0.78rem',
+                color: 'var(--text-secondary)',
+                marginBottom: '1rem',
+                padding: '0.55rem 0.75rem',
+                background: 'rgba(255,255,255,0.03)',
+                borderRadius: '6px',
+                border: '1px solid rgba(255,255,255,0.07)',
+              }}
+            >
+              ℹ️ Närvarostatus är uppskattad via hjärtslag (upp till ~2 min fördröjning vid abrupt avbrott; inaktiv efter 3 min eller i bakgrunden; kopplas bort efter 15 min inaktivitet).
+            </div>
+          )}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
             {(() => {
               const tabMembers = membersList.filter(m =>
@@ -1524,12 +1552,42 @@ export default function AdminDashboard() {
 
               return filteredMembers.map(m => {
                 const { lastActiveAt, lastSignInAt } = resolveLastActivity(m.last_seen_at, m.last_sign_in_at);
+                const presence = resolveUserPresenceStatus(freshPresenceSessions, m.id, now);
+                const presenceBadgeStyle =
+                  presence.state === 'online'
+                    ? { background: 'rgba(16,185,129,0.16)', color: '#34d399', border: '1px solid rgba(16,185,129,0.45)' }
+                    : presence.state === 'idle'
+                      ? { background: 'rgba(245,158,11,0.15)', color: '#fbbf24', border: '1px solid rgba(245,158,11,0.4)' }
+                      : { background: 'rgba(148,163,184,0.12)', color: '#94a3b8', border: '1px solid rgba(148,163,184,0.25)' };
+                const presenceText =
+                  presence.state === 'online'
+                    ? `🟢 Online${presence.pageLabel ? ` · ${presence.pageLabel}` : ''}${presence.sessionCount > 1 ? ` (${presence.sessionCount})` : ''}`
+                    : presence.state === 'idle'
+                      ? `🟡 Inaktiv${presence.pageLabel ? ` · ${presence.pageLabel}` : ''}`
+                      : '⚫ Offline';
                 return (
               <div key={m.id} style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', background: 'rgba(255,255,255,0.05)', padding: '1rem', borderRadius: '8px', borderLeft: m.is_banned ? '4px solid #f43f5e' : '4px solid rgba(99,102,241,0.4)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'flex-start' }}>
                   <div>
-                    <div style={{ fontWeight: 'bold', fontSize: '1rem', color: m.is_banned ? '#f43f5e' : '#fff' }}>
-                      {m.email} {m.is_banned && '(BLOCKERAD)'}
+                    <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                      <span style={{ fontWeight: 'bold', fontSize: '1rem', color: m.is_banned ? '#f43f5e' : '#fff' }}>
+                        {m.email} {m.is_banned && '(BLOCKERAD)'}
+                      </span>
+                      {adminTab === 'users' && (
+                        <span
+                          data-testid={`presence-badge-${m.id}`}
+                          style={{
+                            ...presenceBadgeStyle,
+                            padding: '0.15rem 0.5rem',
+                            borderRadius: '999px',
+                            fontSize: '0.73rem',
+                            fontWeight: 600,
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {presenceText}
+                        </span>
+                      )}
                     </div>
                     <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
                       Senast aktiv: {lastActiveAt ? new Date(lastActiveAt).toLocaleString('sv-SE') : 'Aldrig'}

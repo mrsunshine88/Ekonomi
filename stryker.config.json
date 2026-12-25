@@ -19,6 +19,7 @@
     "src/utils/bankParser.ts",
     "src/utils/normalization.ts",
     "src/adminHelpers.ts",
+    "src/utils/presenceHelpers.ts",
     "src/utils/supportHelpers.ts",
     "api/_cronHelpers.js"
   ],

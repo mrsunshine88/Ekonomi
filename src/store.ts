@@ -101,7 +101,10 @@ export type PresenceEntry = {
   role: string;
   page: string;
   page_label: string;
+  status?: 'active' | 'idle';
   page_entered_at: string;
+  last_activity_at?: string;
+  updated_at?: string;
 };
 
 interface StoreState {

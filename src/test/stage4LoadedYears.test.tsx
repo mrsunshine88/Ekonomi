@@ -40,6 +40,7 @@ vi.mock('../supabase', () => {
       auth: {
         getSession: vi.fn(async () => ({ data: { session: null } }))
       },
+      rpc: vi.fn(() => Promise.resolve({ data: null, error: null })),
       from: vi.fn(() => ({
         insert: vi.fn(() => Promise.resolve({ error: null })),
         select: vi.fn().mockReturnThis(),

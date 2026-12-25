@@ -704,6 +704,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       window.addEventListener(evt, markInteraction, { passive: true });
     }
     document.addEventListener('visibilitychange', handleVisibilityOrOnline);
+    window.addEventListener('pageshow', handleVisibilityOrOnline);
+    window.addEventListener('focus', handleVisibilityOrOnline);
     window.addEventListener('online', handleVisibilityOrOnline);
 
     // Periodisk kontroll (var 60:e sekund) som endast pingar om verklig interaktion skett
@@ -718,6 +720,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         window.removeEventListener(evt, markInteraction);
       }
       document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
+      window.removeEventListener('pageshow', handleVisibilityOrOnline);
+      window.removeEventListener('focus', handleVisibilityOrOnline);
       window.removeEventListener('online', handleVisibilityOrOnline);
     };
   }, [authStatus, userId]);
