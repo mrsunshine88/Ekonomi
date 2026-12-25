@@ -222,8 +222,8 @@ function App() {
         session_id: sessionStorage.getItem('presence_session_id'),
         user_id: user.id,
         role: isAdmin ? 'admin' : 'user',
-        page: VIEW_TO_URL[currentView as keyof typeof VIEW_TO_URL] || '/',
-        page_label: VIEW_LABELS[currentView] || currentView,
+        page: VIEW_TO_URL[effectiveView as keyof typeof VIEW_TO_URL] || '/',
+        page_label: VIEW_LABELS[effectiveView] || effectiveView,
         page_entered_at: new Date().toISOString(),
       });
     }

@@ -290,8 +290,12 @@ export default function InfoModal({ type, onClose }: InfoModalProps) {
                     <div style={{ marginTop: '0.25rem', fontSize: '0.8rem', color: 'var(--text-secondary)', textAlign: 'center', lineHeight: '1.4' }}>
                       <strong style={{ color: '#fff', fontSize: '0.9rem' }}>{contactInfo.company}</strong>
                       <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: '0.5rem 1rem', marginTop: '0.2rem' }}>
-                        {visibility.orgnr && <span>Org.nr: {contactInfo.orgnr}</span>}
-                        {visibility.vat && <span>VAT: {contactInfo.vat}</span>}
+                        {visibility.orgnr && contactInfo.orgnr?.trim() && contactInfo.orgnr.trim() !== '-' && (
+                          <span>Org.nr: {contactInfo.orgnr}</span>
+                        )}
+                        {visibility.vat && contactInfo.vat?.trim() && contactInfo.vat.trim() !== '-' && (
+                          <span>VAT: {contactInfo.vat}</span>
+                        )}
                       </div>
                       {visibility.address && <div style={{ marginTop: '0.2rem' }}>Säte: {contactInfo.address}</div>}
                     </div>
