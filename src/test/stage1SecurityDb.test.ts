@@ -134,6 +134,56 @@ async function setupPreMigrationLegacyDb() {
       UPDATE public.chat_sessions SET status = 'closed' WHERE id = target_session_id AND assigned_to = auth.uid();
     END;
     $$;
+
+    CREATE OR REPLACE FUNCTION public.release_chat_session(target_session_id UUID)
+    RETURNS void
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    AS $$
+    BEGIN
+      UPDATE public.chat_sessions SET status = 'closed' WHERE id = target_session_id AND assigned_to = auth.uid();
+    END;
+    $$;
+
+    CREATE OR REPLACE FUNCTION public.claim_chat_session(target_session_id UUID)
+    RETURNS void
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    AS $$
+    BEGIN
+      UPDATE public.chat_sessions SET status = 'active' WHERE id = target_session_id;
+    END;
+    $$;
+
+    CREATE OR REPLACE FUNCTION public.toggle_chat_agent(target_email TEXT, enable BOOLEAN)
+    RETURNS void
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    AS $$
+    BEGIN
+      IF NOT public.is_user_admin() THEN RAISE EXCEPTION 'Obehörig.'; END IF;
+    END;
+    $$;
+
+    CREATE OR REPLACE FUNCTION public.admin_approve_system_rule(p_normalized_name TEXT, p_direction TEXT, p_category TEXT, p_norm_version INTEGER)
+    RETURNS void
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    AS $$
+    BEGIN
+      IF NOT public.is_user_admin() THEN RAISE EXCEPTION 'Obehörig.'; END IF;
+    END;
+    $$;
+
+    CREATE OR REPLACE FUNCTION public.admin_reject_system_rule(p_normalized_name TEXT, p_direction TEXT, p_category TEXT)
+    RETURNS void
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    AS $$
+    BEGIN
+      IF NOT public.is_user_admin() THEN RAISE EXCEPTION 'Obehörig.'; END IF;
+    END;
+    $$;
   `);
 
   // Skapa syntetiska testanvändare & hushåll
@@ -425,7 +475,7 @@ describe('Etapp 1 – Isolerad PostgreSQL säkerhets- & RLS-verifiering (SE-037,
       ORDER BY p.proname
     `);
 
-    expect(secDefFns.rows.length).toBeGreaterThanOrEqual(10);
+    expect(secDefFns.rows.length).toBeGreaterThanOrEqual(15);
     for (const fn of secDefFns.rows) {
       expect(fn.anon_exec, `anon får inte kunna köra SECURITY DEFINER-funktionen ${fn.proname}`).toBe(false);
       expect(
@@ -433,6 +483,106 @@ describe('Etapp 1 – Isolerad PostgreSQL säkerhets- & RLS-verifiering (SE-037,
         `${fn.proname} måste ha explicit search_path = pg_catalog, public`
       ).toBe(true);
     }
+
+    await db.close();
+  });
+
+  it('SE-096 (legacy email-PK): add_system_admin/remove_system_admin/get_system_admins fungerar utan 42P10 på legacy system_admins-tabell', async () => {
+    const db = await createIsolatedPostgres();
+    await db.exec(CORE_SCHEMA_SQL);
+
+    // Ersätt system_admins med legacy-schemat från dynamic_admins.sql (email VARCHAR(255) PRIMARY KEY utan user_id)
+    await db.exec(`
+      DROP TABLE public.system_admins CASCADE;
+      CREATE TABLE public.system_admins (
+        email VARCHAR(255) PRIMARY KEY,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      INSERT INTO auth.users (id, email, email_confirmed_at) VALUES
+        ('${SUPERADMIN_ID}', 'apersson508@gmail.com', now()),
+        ('${ADMIN_ID}', 'admin@example.test', now()),
+        ('${FOUNDER_A_ID}', 'newadmin@example.test', now());
+      INSERT INTO public.system_admins (email) VALUES ('admin@example.test');
+    `);
+
+    const migrationSql = readFileSync(MIGRATION_PATH, 'utf-8');
+    await db.exec(migrationSql);
+    await db.exec(migrationSql);
+
+    // Lägg till ny admin samt uppdatera befintlig legacy-rad utan 42P10 eller PK-kollision
+    await runAsUser(db, { userId: ADMIN_ID, email: 'admin@example.test' }, async () => {
+      await db.query(`SELECT public.add_system_admin('newadmin@example.test')`);
+      await db.query(`SELECT public.add_system_admin('newadmin@example.test')`);
+      await db.query(`SELECT public.add_system_admin('admin@example.test')`);
+    });
+
+    const isNewAdmin = await runAsUser(db, { userId: FOUNDER_A_ID, email: 'newadmin@example.test' }, async () => {
+      const res = await db.query<{ is_user_admin: boolean }>('SELECT public.is_user_admin()');
+      return res.rows[0].is_user_admin;
+    });
+    expect(isNewAdmin).toBe(true);
+
+    const admins = await runAsUser(db, { userId: ADMIN_ID, email: 'admin@example.test' }, async () => {
+      const res = await db.query<{ email: string }>('SELECT email FROM public.get_system_admins()');
+      return res.rows.map((r) => r.email);
+    });
+    expect(admins).toContain('newadmin@example.test');
+
+    await runAsUser(db, { userId: ADMIN_ID, email: 'admin@example.test' }, async () => {
+      await db.query(`SELECT public.remove_system_admin('newadmin@example.test')`);
+    });
+
+    const isStillAdmin = await runAsUser(db, { userId: FOUNDER_A_ID, email: 'newadmin@example.test' }, async () => {
+      const res = await db.query<{ is_user_admin: boolean }>('SELECT public.is_user_admin()');
+      return res.rows[0].is_user_admin;
+    });
+    expect(isStillAdmin).toBe(false);
+
+    await db.close();
+  });
+
+  it('SE-054 (nya hushåll): DEFAULT auth.uid() sätter created_by automatiskt och skyddar grundare i nyupprättade hushåll', async () => {
+    const db = await setupPreMigrationLegacyDb();
+    await db.exec(readFileSync(MIGRATION_PATH, 'utf-8'));
+
+    // Tillåt authenticated att skapa hushåll (som i produktion)
+    await db.exec(`
+      DROP POLICY IF EXISTS "households_insert_authenticated" ON public.households;
+      CREATE POLICY "households_insert_authenticated" ON public.households
+        FOR INSERT TO authenticated WITH CHECK (true);
+    `);
+
+    const NEW_HH_ID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+
+    // FOUNDER_A skapar nytt hushåll utan att uttryckligen skicka created_by
+    await runAsUser(db, { userId: FOUNDER_A_ID, email: 'founder-a@example.test' }, async () => {
+      await db.query(`INSERT INTO public.households (id, stripe_status) VALUES ($1, 'free')`, [NEW_HH_ID]);
+    });
+
+    const createdHh = await db.query<{ created_by: string | null }>(
+      `SELECT created_by FROM public.households WHERE id = $1`,
+      [NEW_HH_ID]
+    );
+    expect(createdHh.rows[0]?.created_by).toBe(FOUNDER_A_ID);
+
+    // Placera både FOUNDER_A och COOWNER_A som owners i nya hushållet
+    await db.query(
+      `UPDATE public.profiles SET household_id = $1, role = 'owner' WHERE id IN ($2, $3)`,
+      [NEW_HH_ID, FOUNDER_A_ID, COOWNER_A_ID]
+    );
+
+    // COOWNER_A får INTE degradera eller kicka grundaren av det nya hushållet
+    await expect(
+      runAsUser(db, { userId: COOWNER_A_ID, email: 'coowner-a@example.test' }, async () => {
+        await db.query(`SELECT public.set_user_role($1, 'member')`, [FOUNDER_A_ID]);
+      })
+    ).rejects.toThrow(/grundare/i);
+
+    await expect(
+      runAsUser(db, { userId: COOWNER_A_ID, email: 'coowner-a@example.test' }, async () => {
+        await db.query(`SELECT public.kick_household_member($1)`, [FOUNDER_A_ID]);
+      })
+    ).rejects.toThrow(/grundare/i);
 
     await db.close();
   });

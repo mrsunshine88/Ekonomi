@@ -17,12 +17,14 @@ export default function ChatBubble() {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isOpenRef = useRef(isOpen);
   const chatGenerationRef = useRef(0);
+  const sessionOwnerRef = useRef<string | null>(null);
   const verifyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const userId = user?.id ?? null;
 
   // SE-073: Nollställ all chattdata och invalidera pågående asynkrona svar omedelbart vid kontobyte/utloggning
   useEffect(() => {
     chatGenerationRef.current += 1;
+    sessionOwnerRef.current = userId;
     if (verifyTimerRef.current !== null) {
       clearTimeout(verifyTimerRef.current);
       verifyTimerRef.current = null;
@@ -126,6 +128,7 @@ export default function ChatBubble() {
       if (chatGenerationRef.current !== generationAtStart) return;
 
       if (sessionData) {
+        sessionOwnerRef.current = userId;
         setSessionId(sessionData.id);
         setSessionStatus(sessionData.status as any);
         // Fetch messages
@@ -147,9 +150,9 @@ export default function ChatBubble() {
     initChat();
   }, [userId, visitorId, chatGlobalOpen]);
 
-  // Listen to new messages and session status changes if we have a session
+  // Listen to new messages and session status changes if we have a session belonging to current user
   useEffect(() => {
-    if (!sessionId) return;
+    if (!sessionId || sessionOwnerRef.current !== userId) return;
 
     const generationAtStart = chatGenerationRef.current;
     const channel = supabase.channel(`chat_${sessionId}_${generationAtStart}`)
@@ -179,19 +182,23 @@ export default function ChatBubble() {
 
   // Prenumerera på kö-förändringar i realtid + en långsam fallback-poll
   useEffect(() => {
-    if (sessionStatus !== 'waiting' || !sessionId) {
+    if (sessionStatus !== 'waiting' || !sessionId || sessionOwnerRef.current !== userId) {
       setQueuePosition(null);
       return;
     }
 
+    const generationAtStart = chatGenerationRef.current;
+
     const fetchQueue = async () => {
       const { data: mySession } = await supabase.from('chat_sessions').select('created_at').eq('id', sessionId).single();
+      if (chatGenerationRef.current !== generationAtStart) return;
       if (mySession) {
         const { count } = await supabase
           .from('chat_sessions')
           .select('*', { count: 'exact', head: true })
           .eq('status', 'waiting')
           .lt('created_at', mySession.created_at);
+        if (chatGenerationRef.current !== generationAtStart) return;
         if (count !== null) setQueuePosition(count + 1);
       }
     };
@@ -203,11 +210,13 @@ export default function ChatBubble() {
     const interval = setInterval(fetchQueue, 30000);
 
     // Realtidsprenumeration på databasen (tvingar en uppdatering så fort någon chatt ändras)
-    const queueChannel = supabase.channel('global_queue_updates_for_visitor')
+    const queueChannel = supabase.channel(`global_queue_updates_for_visitor_${generationAtStart}`)
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'chat_sessions' }, () => {
+        if (chatGenerationRef.current !== generationAtStart) return;
         fetchQueue();
       })
       .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'chat_sessions' }, () => {
+        if (chatGenerationRef.current !== generationAtStart) return;
         fetchQueue();
       })
       .subscribe();
@@ -216,12 +225,13 @@ export default function ChatBubble() {
       clearInterval(interval);
       supabase.removeChannel(queueChannel);
     };
-  }, [sessionStatus, sessionId]);
+  }, [sessionStatus, sessionId, userId]);
 
   const sendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!inputText.trim() || (!user && !visitorId) || isSending) return;
     
+    const generationAtSend = chatGenerationRef.current;
     setIsSending(true);
     let currentSessionId = sessionId;
 
@@ -238,13 +248,14 @@ export default function ChatBubble() {
           .select('id')
           .single();
           
+        if (chatGenerationRef.current !== generationAtSend) return;
         if (sessionErr) throw sessionErr;
         currentSessionId = newSession.id;
+        sessionOwnerRef.current = userId;
         setSessionId(newSession.id);
         
         // Fix: Läs av status igen efter en halv sekund eftersom backend-triggern 
         // kan tilldela ärendet omedelbart (innan vår websocket hinner prenumerera)
-        const generationAtSend = chatGenerationRef.current;
         if (verifyTimerRef.current !== null) {
           clearTimeout(verifyTimerRef.current);
         }
@@ -263,6 +274,7 @@ export default function ChatBubble() {
             // väcker vi agentens telefon via verifierat API-anrop (SE-004).
             if (verifySession.status === 'assigned' && verifySession.assigned_name) {
               const { data: { session } } = await supabase.auth.getSession();
+              if (chatGenerationRef.current !== generationAtSend) return;
               const headers: Record<string, string> = { 'Content-Type': 'application/json' };
               if (session?.access_token) {
                 headers.Authorization = `Bearer ${session.access_token}`;
@@ -292,6 +304,7 @@ export default function ChatBubble() {
         .select()
         .single();
         
+      if (chatGenerationRef.current !== generationAtSend) return;
       if (msgErr) throw msgErr;
 
       setMessages(prev => {
@@ -299,14 +312,15 @@ export default function ChatBubble() {
         return [...prev, insertedMsg];
       });
 
-
-
       setInputText('');
     } catch (err: any) {
+      if (chatGenerationRef.current !== generationAtSend) return;
       console.error("Kunde inte skicka meddelande", err);
       alert("Något gick fel: " + (err.message || err.details || JSON.stringify(err)));
     } finally {
-      setIsSending(false);
+      if (chatGenerationRef.current === generationAtSend) {
+        setIsSending(false);
+      }
     }
   };
 

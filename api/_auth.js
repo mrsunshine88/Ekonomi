@@ -166,7 +166,7 @@ export async function verifySystemAdmin(supabase, user) {
     return { ok: false, status: 401, error: 'Autentisering krävs.' };
   }
 
-  if (user.email === SUPERADMIN_EMAIL) {
+  if (typeof user.email === 'string' && user.email.toLowerCase() === SUPERADMIN_EMAIL) {
     return { ok: true };
   }
 

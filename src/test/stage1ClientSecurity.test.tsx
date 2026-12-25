@@ -293,6 +293,88 @@ describe('Etapp 1 – Klient- & Integritetssäkerhet (SE-088, SE-038, SE-073, SE
       fireEvent.click(bubbleBtnB);
       expect(screen.queryByText(LATE_SECRET)).toBeNull();
     });
+
+    it('kastar bort ett pågående sendMessage-svar från User A efter kontobyte till User B (SE-073)', async () => {
+      const USER_A = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', email: 'a@example.test' };
+      const USER_B = { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', email: 'b@example.test' };
+      const IN_FLIGHT_SECRET = 'Pågående hemligt utkast från User A';
+
+      let resolveInsertMsg!: (val: { data: { id: string; session_id: string; sender_type: string; message: string }; error: null }) => void;
+      const insertMsgPromise = new Promise<{
+        data: { id: string; session_id: string; sender_type: string; message: string };
+        error: null;
+      }>((res) => {
+        resolveInsertMsg = res;
+      });
+
+      mockAuthState.user = USER_A;
+
+      mockFrom.mockImplementation((table: string) => {
+        if (table === 'global_settings') {
+          const b: Record<string, unknown> = {
+            select: () => b,
+            eq: () => b,
+            single: async () => ({ data: { value: 'true' }, error: null }),
+          };
+          return b;
+        }
+        if (table === 'chat_sessions') {
+          const b: Record<string, unknown> = {
+            select: () => b,
+            in: () => b,
+            order: () => b,
+            limit: () => b,
+            eq: () => b,
+            maybeSingle: async () => ({ data: null, error: null }),
+            insert: () => ({
+              select: () => ({
+                single: async () => ({ data: { id: 'sess-a-inflight' }, error: null }),
+              }),
+            }),
+          };
+          return b;
+        }
+        if (table === 'chat_messages') {
+          const b: Record<string, unknown> = {
+            select: () => b,
+            eq: () => b,
+            order: async () => ({ data: [], error: null }),
+            insert: () => ({
+              select: () => ({
+                single: () => insertMsgPromise,
+              }),
+            }),
+          };
+          return b;
+        }
+        return { select: () => ({ eq: () => ({ single: async () => ({ data: null, error: null }) }) }) };
+      });
+
+      const { default: ChatBubble } = await import('../components/ChatBubble');
+      const { rerender, container } = render(React.createElement(ChatBubble));
+
+      const bubbleBtnA = await screen.findByRole('button', { name: '💬' });
+      fireEvent.click(bubbleBtnA);
+
+      const input = screen.getByPlaceholderText(/skriv ett meddelande/i);
+      fireEvent.change(input, { target: { value: IN_FLIGHT_SECRET } });
+      fireEvent.submit(container.querySelector('form')!);
+
+      // Byt användare till User B MEDAN sendMessage fortfarande väntar på chat_messages.insert
+      mockAuthState.user = USER_B;
+      rerender(React.createElement(ChatBubble));
+
+      // Nu anländer det sena svaret från User A:s insert
+      resolveInsertMsg({
+        data: { id: 'msg-inflight', session_id: 'sess-a-inflight', sender_type: 'user', message: IN_FLIGHT_SECRET },
+        error: null,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const bubbleBtnB = await screen.findByRole('button', { name: '💬' });
+      fireEvent.click(bubbleBtnB);
+      expect(screen.queryByText(IN_FLIGHT_SECRET)).toBeNull();
+    });
   });
 
   describe('SE-068: Neutralt registreringsmeddelande utan kontouppräkning', () => {

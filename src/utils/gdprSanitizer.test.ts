@@ -16,7 +16,7 @@ describe('src/utils/gdprSanitizer.ts (SE-038)', () => {
     expect(isAllowedGdprStorageKey('theme')).toBe(true);
 
     expect(isAllowedGdprStorageKey('')).toBe(false);
-    expect(isAllowedGdprStorageKey('sb-radulzfekkupfxclruzk-auth-token')).toBe(false);
+    expect(isAllowedGdprStorageKey('sb-synthref000000000000-auth-token')).toBe(false);
     expect(isAllowedGdprStorageKey('sb-isolated-auth-token')).toBe(false);
     expect(isAllowedGdprStorageKey('visitor_session_id')).toBe(false);
     expect(isAllowedGdprStorageKey('arbitrary_key')).toBe(false);

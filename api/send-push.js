@@ -38,10 +38,6 @@ export default async function handler(req, res) {
   }
 
   const payload = req.body && typeof req.body === 'object' ? req.body : {};
-  if (payload.action !== 'assigned') {
-    return res.status(200).json({ message: 'Not an assignment event, ignored.' });
-  }
-
   const supabase = createClient(supabaseUrl, supabaseServiceKey);
   const hasBearerHeader = extractBearerToken(req.headers) !== null;
   const sessionId = typeof payload.session_id === 'string' ? payload.session_id.trim() : '';
@@ -56,6 +52,10 @@ export default async function handler(req, res) {
     authenticatedUser = auth.user;
   } else if (!isValidUuid(sessionId) || visitorId.length === 0) {
     return res.status(401).json({ error: 'Autentisering krävs.' });
+  }
+
+  if (payload.action !== 'assigned') {
+    return res.status(200).json({ message: 'Not an assignment event, ignored.' });
   }
 
   if (!isValidUuid(sessionId)) {
@@ -76,7 +76,7 @@ export default async function handler(req, res) {
     }
 
     if (!chatSession) {
-      return res.status(404).json({ error: 'Ärendet hittades inte.' });
+      return res.status(403).json({ error: 'Åtkomst nekad till detta ärende.' });
     }
 
     // Verifiera att anroparen är behörig för exakt denna session

@@ -277,7 +277,16 @@ describe('api/_auth.js – komplett säkerhets- & mutationssvit', () => {
     });
 
     expect(await verifySystemAdmin(supabase, { id: 'sa-1', email: SUPERADMIN_EMAIL })).toEqual({ ok: true });
+    expect(await verifySystemAdmin(supabase, { id: 'sa-2', email: 'APersson508@GMAIL.COM' })).toEqual({ ok: true });
     expect(from).not.toHaveBeenCalled();
+
+    // Användare utan email-sträng går vidare till system_admins-slagning utan krasch
+    maybeSingle.mockResolvedValueOnce({ data: null, error: null });
+    expect(await verifySystemAdmin(supabase, { id: 'no-email-user' })).toEqual({
+      ok: false,
+      status: 403,
+      error: 'Endast systemadministratörer har åtkomst.',
+    });
 
     maybeSingle.mockResolvedValueOnce({ data: null, error: { message: 'timeout' } });
     expect(await verifySystemAdmin(supabase, { id: 'u-1', email: 'u@example.test' })).toEqual({

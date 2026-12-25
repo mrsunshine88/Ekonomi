@@ -32,9 +32,9 @@ WHERE sa.email IS NULL
   AND sa.user_id IS NOT NULL
   AND sa.user_id = u.id;
 
+DROP INDEX IF EXISTS public.idx_system_admins_user_id_unique;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_system_admins_user_id_unique
-  ON public.system_admins (user_id)
-  WHERE user_id IS NOT NULL;
+  ON public.system_admins (user_id);
 
 -- Skärp RLS på system_admins (ingen publik/anon-läsning av hela adminlistan)
 ALTER TABLE public.system_admins ENABLE ROW LEVEL SECURITY;
@@ -118,9 +118,18 @@ BEGIN
     RAISE EXCEPTION 'Hittade inget användarkonto med den e-postadressen.';
   END IF;
 
-  INSERT INTO public.system_admins (user_id, email)
-  VALUES (v_target_uid, v_clean_email)
-  ON CONFLICT (user_id) DO UPDATE SET email = EXCLUDED.email;
+  -- Hantera säkert både legacy email-PK och kanonisk user_id-PK utan konflikt (SE-096)
+  UPDATE public.system_admins
+  SET user_id = v_target_uid,
+      email = v_clean_email
+  WHERE user_id = v_target_uid
+     OR lower(COALESCE(email, '')) = v_clean_email;
+
+  IF NOT FOUND THEN
+    INSERT INTO public.system_admins (user_id, email)
+    VALUES (v_target_uid, v_clean_email)
+    ON CONFLICT (user_id) DO UPDATE SET email = EXCLUDED.email;
+  END IF;
 
   RETURN 'Success';
 END;
@@ -193,7 +202,10 @@ GRANT EXECUTE ON FUNCTION public.get_system_admins() TO authenticated;
 -- 2. SE-054: Explicit hushållsgrundare (households.created_by) + säker set_user_role
 -- ----------------------------------------------------------------------------
 ALTER TABLE public.households
-  ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES auth.users(id) ON DELETE SET NULL;
+  ADD COLUMN IF NOT EXISTS created_by UUID DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE SET NULL;
+
+ALTER TABLE public.households
+  ALTER COLUMN created_by SET DEFAULT auth.uid();
 
 -- Säker backfill för befintliga hushåll: välj äldsta 'owner' (fallback äldsta medlem)
 UPDATE public.households h
@@ -488,10 +500,12 @@ DECLARE
     'public.set_global_setting(character varying, character varying)',
     'public.set_admin_secret(character varying, character varying)',
     'public.delete_admin_secret(character varying)',
+    'public.toggle_chat_agent(text, boolean)',
     'public.toggle_chat_agent(text, boolean, boolean, boolean)',
     'public.toggle_chat_agent(text, boolean, boolean, boolean, boolean, integer, integer, integer)',
-    'public.admin_approve_system_rule(uuid, text)',
-    'public.admin_reject_system_rule(uuid)'
+    'public.admin_approve_system_rule(text, text, text, integer)',
+    'public.admin_approve_system_rule(text, text, text, text, integer)',
+    'public.admin_reject_system_rule(text, text, text)'
   ];
   -- Agent- & slutanvändarfunktioner (med intern auth.uid()/rollkontroll): endast authenticated
   v_user_sigs TEXT[] := ARRAY[
@@ -508,8 +522,10 @@ DECLARE
     'public.agent_set_status(text)',
     'public.auto_assign_oldest_chat()',
     'public.manual_assign_oldest_chat()',
+    'public.claim_chat_session(uuid)',
     'public.accept_assigned_chat_session(uuid)',
     'public.accept_assigned_chat_session(uuid, text)',
+    'public.release_chat_session(uuid)',
     'public.release_chat_session(uuid, text)',
     'public.unclaim_chat_session(uuid)'
   ];

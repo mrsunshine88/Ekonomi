@@ -31,7 +31,7 @@ function buildFakeSession(userId: string, email: string) {
   };
 }
 
-test.describe('Etapp 1 – E2E Säkerhets- & Integritetsverifiering (SE-088, SE-068, SE-056, SE-073)', () => {
+test.describe('Etapp 1 – E2E Säkerhets- & Integritetsverifiering (SE-088, SE-068, SE-056)', () => {
   test('SE-088: 0 anrop till clarity.ms vid sidladdning och i appen', async ({ page }) => {
     const clarityRequests: string[] = [];
     page.on('request', (req) => {
