@@ -6,8 +6,7 @@
   },
   "checkers": [],
   "mutate": [
-    "src/utils/bankParser.ts",
-    "src/utils/normalization.ts"
+    "src/adminHelpers.ts"
   ],
   "coverageAnalysis": "perTest",
   "timeoutMS": 3000,

@@ -72,6 +72,7 @@ export default function AuthModal() {
         }
 
         if (data?.user) {
+          trackFunnelEvent('register_complete', { source: 'auth_modal' });
           if (data.session) {
             const { error: profileError } = await supabase
               .from('profiles')

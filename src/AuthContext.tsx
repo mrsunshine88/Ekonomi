@@ -9,6 +9,7 @@ import {
   withTimeout,
 } from './authHelpers';
 import type { AuthStatus } from './authHelpers';
+import { LAST_SEEN_PING_INTERVAL_MS, shouldPingLastSeen } from './adminHelpers';
 
 export type { AuthStatus };
 
@@ -611,6 +612,107 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     };
   }, [authStatus, userId, userEmail, bootstrapAttempt, fetchHousehold]);
+
+  // Effekt 3 (SE-090): Begränsad, icke-blockerande aktivitetsspårning (profiles.last_seen_at).
+  // Samlar ALDRIG innehåll i tangenttryckningar eller ekonomidata, och pingar ALDRIG en övergiven flik.
+  useEffect(() => {
+    if (authStatus !== 'ready' || !userId || typeof window === 'undefined') {
+      return;
+    }
+
+    let cancelled = false;
+    let hasInteraction = false;
+    const storageKey = `last_seen_ping_${userId}`;
+
+    const readLastPingMs = (): number | null => {
+      try {
+        const raw = localStorage.getItem(storageKey);
+        if (!raw) return null;
+        const parsed = Number(raw);
+        return Number.isFinite(parsed) ? parsed : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const writeLastPingMs = (ms: number) => {
+      try {
+        localStorage.setItem(storageKey, String(ms));
+      } catch {
+        // Ignorera om localStorage är begränsat
+      }
+    };
+
+    const tryPing = (isInitialMount: boolean) => {
+      if (cancelled || userRef.current?.id !== userId) return;
+      const nowMs = Date.now();
+      const isVisible =
+        typeof document === 'undefined' || document.visibilityState === 'visible';
+      const isOnline =
+        typeof navigator === 'undefined' || navigator.onLine !== false;
+
+      if (
+        !shouldPingLastSeen({
+          nowMs,
+          lastPingMs: readLastPingMs(),
+          minIntervalMs: LAST_SEEN_PING_INTERVAL_MS,
+          isVisible,
+          isOnline,
+          hasInteraction,
+          isInitialMount,
+        })
+      ) {
+        return;
+      }
+
+      hasInteraction = false;
+      writeLastPingMs(nowMs);
+      Promise.resolve(supabase.rpc('touch_last_seen')).catch(() => {
+        // Icke-kritisk aktivitetsspårning får aldrig påverka appens auth- eller laddningsflöde
+      });
+    };
+
+    const markInteraction = () => {
+      hasInteraction = true;
+      tryPing(false);
+    };
+
+    const handleVisibilityOrOnline = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        tryPing(true);
+      }
+    };
+
+    // Initial ping vid öppning/uppstart med befintlig session
+    tryPing(true);
+
+    const interactionEvents: (keyof WindowEventMap)[] = [
+      'pointerdown',
+      'keydown',
+      'scroll',
+      'touchstart',
+    ];
+    for (const evt of interactionEvents) {
+      window.addEventListener(evt, markInteraction, { passive: true });
+    }
+    document.addEventListener('visibilitychange', handleVisibilityOrOnline);
+    window.addEventListener('online', handleVisibilityOrOnline);
+
+    // Periodisk kontroll (var 60:e sekund) som endast pingar om verklig interaktion skett
+    const checkTimer = setInterval(() => {
+      tryPing(false);
+    }, 60_000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(checkTimer);
+      for (const evt of interactionEvents) {
+        window.removeEventListener(evt, markInteraction);
+      }
+      document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
+      window.removeEventListener('online', handleVisibilityOrOnline);
+    };
+  }, [authStatus, userId]);
 
   return (
     <AuthContext.Provider

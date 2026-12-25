@@ -1,8 +1,25 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { useStore } from '../store';
 import type { PresenceEntry } from '../store';
 import { supabase } from '../supabase';
+import {
+  AUTHENTICATED_STUCK_THRESHOLDS,
+  formatQueueWaitTime,
+  getStuckSessions,
+  normalizeAdminUserRow,
+  resolveLastActivity,
+  validateStripeSecretInputs,
+} from '../adminHelpers';
+import type { AdminUserRow, RawAdminUserRow } from '../adminHelpers';
+
+function getErrorMessage(e: unknown): string {
+  if (e instanceof Error) return e.message;
+  if (typeof e === 'object' && e !== null && 'message' in e) {
+    return String((e as { message: unknown }).message);
+  }
+  return JSON.stringify(e);
+}
 
 // ─── Funnel config ──────────────────────────────────────────────────────────
 const FUNNEL_STEPS = [
@@ -21,58 +38,51 @@ function SupportQueueWidget() {
   const [waitingChat, setWaitingChat] = useState(0);
   const [waitingSupport, setWaitingSupport] = useState(0);
   const [waitingInfo, setWaitingInfo] = useState(0);
-  const [longestWaitChat, setLongestWaitChat] = useState<string | null>(null);
-  const [longestWaitSupport, setLongestWaitSupport] = useState<string | null>(null);
-  const [longestWaitInfo, setLongestWaitInfo] = useState<string | null>(null);
+  const [chatOldestMs, setChatOldestMs] = useState<number | null>(null);
+  const [supportOldestMs, setSupportOldestMs] = useState<number | null>(null);
+  const [infoOldestMs, setInfoOldestMs] = useState<number | null>(null);
   const [agentCount, setAgentCount] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const formatWait = (oldestDate: Date | null) => {
-    if (!oldestDate) return null;
-    const secs = Math.floor((Date.now() - oldestDate.getTime()) / 1000);
-    const m = Math.floor(secs / 60);
-    const s = secs % 60;
-    return `${m}:${String(s).padStart(2, '0')}`;
-  };
-
-  const fetchQueueStats = async () => {
+  const fetchQueueStats = useCallback(async () => {
     const { data } = await supabase
       .from('chat_sessions')
       .select('created_at, ticket_type, inbound_address')
       .eq('status', 'waiting');
-    
+
     if (data) {
       let chat = 0;
       let support = 0;
       let info = 0;
-      let chatOldest: Date | null = null;
-      let supportOldest: Date | null = null;
-      let infoOldest: Date | null = null;
+      let chatOldest: number | null = null;
+      let supportOldest: number | null = null;
+      let infoOldest: number | null = null;
 
-      data.forEach(d => {
-        const dDate = new Date(d.created_at);
+      for (const d of data) {
+        const dMs = Date.parse(d.created_at);
+        if (Number.isNaN(dMs)) continue;
         if (d.ticket_type === 'email') {
           if (d.inbound_address?.includes('info@')) {
             info++;
-            if (!infoOldest || dDate < infoOldest) infoOldest = dDate;
+            if (infoOldest === null || dMs < infoOldest) infoOldest = dMs;
           } else {
-            support++; // Fallback if it's email but not info
-            if (!supportOldest || dDate < supportOldest) supportOldest = dDate;
+            support++;
+            if (supportOldest === null || dMs < supportOldest) supportOldest = dMs;
           }
         } else {
           chat++;
-          if (!chatOldest || dDate < chatOldest) chatOldest = dDate;
+          if (chatOldest === null || dMs < chatOldest) chatOldest = dMs;
         }
-      });
+      }
 
       setWaitingChat(chat);
       setWaitingSupport(support);
       setWaitingInfo(info);
-      setLongestWaitChat(formatWait(chatOldest));
-      setLongestWaitSupport(formatWait(supportOldest));
-      setLongestWaitInfo(formatWait(infoOldest));
+      setChatOldestMs(chatOldest);
+      setSupportOldestMs(supportOldest);
+      setInfoOldestMs(infoOldest);
     }
 
-    // Hämta aktiva agenter
     try {
       const { data: agents } = await supabase
         .from('agent_sessions')
@@ -82,21 +92,32 @@ function SupportQueueWidget() {
     } catch {
       // agent_sessions kanske inte finns än (SQL ej kört)
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchQueueStats();
-    const interval = setInterval(fetchQueueStats, 15000);
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) void fetchQueueStats();
+    });
+    const pollInterval = setInterval(() => void fetchQueueStats(), 15000);
+    const tickInterval = setInterval(() => setNowMs(Date.now()), 1000);
 
     const channel = supabase.channel('admin_queue_stats')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_sessions' }, fetchQueueStats)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'agent_sessions' }, fetchQueueStats)
       .subscribe();
 
     return () => {
-      clearInterval(interval);
+      cancelled = true;
+      clearInterval(pollInterval);
+      clearInterval(tickInterval);
       supabase.removeChannel(channel);
     };
-  }, []);
+  }, [fetchQueueStats]);
+
+  const longestWaitChat = chatOldestMs !== null ? formatQueueWaitTime(nowMs - chatOldestMs) : null;
+  const longestWaitSupport = supportOldestMs !== null ? formatQueueWaitTime(nowMs - supportOldestMs) : null;
+  const longestWaitInfo = infoOldestMs !== null ? formatQueueWaitTime(nowMs - infoOldestMs) : null;
 
   const renderQueueCard = (title: string, icon: string, count: number, longestWait: string | null, themeColor: string) => (
     <div style={{ marginBottom: '1.5rem', padding: '1.5rem', background: `rgba(${themeColor},0.05)`, borderRadius: '12px', border: `1px solid rgba(${themeColor},0.2)` }}>
@@ -121,7 +142,7 @@ function SupportQueueWidget() {
       </div>
       {count > 0 && longestWait && (
         <div style={{ marginTop: '0.75rem', fontSize: '0.85rem', color: '#f59e0b', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-          ⚠️ {count} kund{count > 1 ? 'er' : ''} väntar – längst {longestWait} min
+          ⚠️ {count} kund{count > 1 ? 'er' : ''} väntar – längst {longestWait}
         </div>
       )}
     </div>
@@ -142,54 +163,69 @@ function AgentLiveMonitor() {
   interface AgentInfo { agent_id: string; status: AgentStatusType; updated_at: string; agent_email?: string; }
 
   const [agents, setAgents] = useState<AgentInfo[]>([]);
-  const [, setTick] = useState(0); // force re-render for timer
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const statusColor: Record<AgentStatusType, string> = { offline: '#6b7280', available: '#10b981', busy: '#f59e0b', post_work: '#f97316', break: '#8b5cf6', lunch: '#ec4899', other_absence: '#ef4444' };
   const statusLabel: Record<AgentStatusType, string> = { offline: 'Frånkopplad', available: 'Ledig', busy: 'I ärende', post_work: 'Efterarbete', break: 'Rast', lunch: 'Lunch', other_absence: 'Övrig frånvaro' };
   const statusIcon: Record<AgentStatusType, string> = { offline: '⚫', available: '🟢', busy: '🟡', post_work: '📝', break: '☕', lunch: '🍔', other_absence: '⛔' };
 
-  const fetchAgents = async () => {
-    // Hämta alla agenter som inte är offline
+  const fetchAgents = useCallback(async () => {
     const { data } = await supabase
       .from('agent_sessions')
       .select('agent_id, status, updated_at')
       .neq('status', 'offline');
-    
+
     if (data && data.length > 0) {
-      // Hämta e-post för varje agent
-      const ids = data.map((a: any) => a.agent_id);
-      const { data: profiles } = await supabase
-        .from('profiles')
-        .select('id, email')
-        .in('id', ids);
-      
       const emailMap: Record<string, string> = {};
-      if (profiles) profiles.forEach((p: any) => { emailMap[p.id] = p.email; });
-      
-      setAgents(data.map((a: any) => ({ ...a, agent_email: emailMap[a.agent_id] || 'Okänd' })));
+
+      // SE-097: Slå upp agenters e-post via admin_get_all_users() (undviker profiles-RLS), fallback till profiles
+      const { data: allUsers } = await supabase.rpc('admin_get_all_users');
+      if (Array.isArray(allUsers)) {
+        for (const u of allUsers as { id: string; email?: string }[]) {
+          if (u.id && u.email) emailMap[u.id] = u.email;
+        }
+      }
+
+      const missingIds = data
+        .map((a: { agent_id: string }) => a.agent_id)
+        .filter((id: string) => !emailMap[id]);
+      if (missingIds.length > 0) {
+        const { data: profiles } = await supabase
+          .from('profiles')
+          .select('id, email')
+          .in('id', missingIds);
+        if (profiles) {
+          for (const p of profiles as { id: string; email?: string }[]) {
+            if (p.id && p.email) emailMap[p.id] = p.email;
+          }
+        }
+      }
+
+      setAgents(
+        (data as { agent_id: string; status: AgentStatusType; updated_at: string }[]).map((a) => ({
+          ...a,
+          agent_email: emailMap[a.agent_id] || 'Okänd',
+        }))
+      );
     } else {
       setAgents([]);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchAgents();
-    // Realtime updates
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) void fetchAgents();
+    });
     const channel = supabase.channel('admin_agent_monitor')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'agent_sessions' }, fetchAgents)
       .subscribe();
-    // Tick varje sekund för tidtagare
-    const timer = setInterval(() => setTick(t => t + 1), 1000);
-    return () => { supabase.removeChannel(channel); clearInterval(timer); };
-  }, []);
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => { cancelled = true; supabase.removeChannel(channel); clearInterval(timer); };
+  }, [fetchAgents]);
 
   const formatDuration = (iso: string) => {
-    const secs = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
-    const h = Math.floor(secs / 3600);
-    const m = Math.floor((secs % 3600) / 60);
-    const s = secs % 60;
-    if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-    return `${m}:${String(s).padStart(2, '0')}`;
+    return formatQueueWaitTime(nowMs - Date.parse(iso));
   };
 
   return (
@@ -251,66 +287,78 @@ function SupportAgentStatsWidget() {
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    fetchStats();
-  }, [timeRange]);
+    let cancelled = false;
 
-  const fetchStats = async () => {
-    setLoading(true);
-    let startDate = new Date();
-    startDate.setHours(0,0,0,0);
-    let endDate = new Date();
-    endDate.setHours(23,59,59,999);
+    const fetchStats = async () => {
+      setLoading(true);
+      const startDate = new Date();
+      startDate.setHours(0, 0, 0, 0);
+      const endDate = new Date();
+      endDate.setHours(23, 59, 59, 999);
 
-    if (timeRange === 'yesterday') {
-      startDate.setDate(startDate.getDate() - 1);
-      endDate.setDate(endDate.getDate() - 1);
-    } else if (timeRange === 'week') {
-      startDate.setDate(startDate.getDate() - 7);
-    } else if (timeRange === 'month') {
-      startDate.setMonth(startDate.getMonth() - 1);
-    }
+      if (timeRange === 'yesterday') {
+        startDate.setDate(startDate.getDate() - 1);
+        endDate.setDate(endDate.getDate() - 1);
+      } else if (timeRange === 'week') {
+        startDate.setDate(startDate.getDate() - 7);
+      } else if (timeRange === 'month') {
+        startDate.setMonth(startDate.getMonth() - 1);
+      }
 
-    const { data: users } = await supabase.rpc('admin_get_all_users');
-    const userMap = new Map();
-    if (users) {
-      users.forEach((u: any) => userMap.set(u.id, u.email));
-    }
-
-    const { data } = await supabase
-      .from('chat_sessions')
-      .select('assigned_to, created_at, updated_at')
-      .eq('status', 'closed')
-      .not('assigned_to', 'is', null)
-      .gte('updated_at', startDate.toISOString())
-      .lte('updated_at', endDate.toISOString());
-
-    if (data) {
-      const agentMap = new Map<string, { count: number, totalTime: number }>();
-      data.forEach(s => {
-        const agentId = s.assigned_to;
-        const email = userMap.get(agentId) || 'Okänd Agent';
-        const start = new Date(s.created_at).getTime();
-        const end = new Date(s.updated_at).getTime();
-        const durationMin = Math.max(0, (end - start) / 60000);
-        
-        if (!agentMap.has(email)) {
-          agentMap.set(email, { count: 0, totalTime: 0 });
+      const { data: users } = await supabase.rpc('admin_get_all_users');
+      if (cancelled) return;
+      const userMap = new Map<string, string>();
+      if (Array.isArray(users)) {
+        for (const u of users as { id: string; email: string }[]) {
+          userMap.set(u.id, u.email);
         }
-        const st = agentMap.get(email)!;
-        st.count++;
-        st.totalTime += durationMin;
-      });
+      }
 
-      const result = Array.from(agentMap.entries()).map(([email, st]) => ({
-        email,
-        count: st.count,
-        avgTime: Math.round(st.totalTime / st.count)
-      })).sort((a, b) => b.count - a.count);
+      const { data } = await supabase
+        .from('chat_sessions')
+        .select('assigned_to, created_at, updated_at')
+        .eq('status', 'closed')
+        .not('assigned_to', 'is', null)
+        .gte('updated_at', startDate.toISOString())
+        .lte('updated_at', endDate.toISOString());
 
-      setStats(result);
-    }
-    setLoading(false);
-  };
+      if (cancelled) return;
+
+      if (data) {
+        const agentMap = new Map<string, { count: number; totalTime: number }>();
+        for (const s of data) {
+          const agentId = s.assigned_to;
+          const email = userMap.get(agentId) || 'Okänd Agent';
+          const start = new Date(s.created_at).getTime();
+          const end = new Date(s.updated_at).getTime();
+          const durationMin = Math.max(0, (end - start) / 60000);
+
+          if (!agentMap.has(email)) {
+            agentMap.set(email, { count: 0, totalTime: 0 });
+          }
+          const st = agentMap.get(email)!;
+          st.count++;
+          st.totalTime += durationMin;
+        }
+
+        const result = Array.from(agentMap.entries())
+          .map(([email, st]) => ({
+            email,
+            count: st.count,
+            avgTime: Math.round(st.totalTime / st.count),
+          }))
+          .sort((a, b) => b.count - a.count);
+
+        setStats(result);
+      }
+      setLoading(false);
+    };
+
+    fetchStats();
+    return () => {
+      cancelled = true;
+    };
+  }, [timeRange]);
 
   return (
     <div style={{ marginBottom: '2.5rem', padding: '1.5rem', background: 'rgba(255,255,255,0.03)', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.1)' }}>
@@ -320,7 +368,7 @@ function SupportAgentStatsWidget() {
         </h3>
         <select 
           value={timeRange} 
-          onChange={(e) => setTimeRange(e.target.value as any)}
+          onChange={(e) => setTimeRange(e.target.value as 'today' | 'yesterday' | 'week' | 'month')}
           style={{ background: '#1e293b', color: '#fff', border: '1px solid rgba(255,255,255,0.2)', padding: '0.5rem', borderRadius: '6px' }}
         >
           <option value="today">Idag</option>
@@ -341,7 +389,7 @@ function SupportAgentStatsWidget() {
               <tr style={{ borderBottom: '1px solid rgba(255,255,255,0.1)' }}>
                 <th style={{ padding: '0.75rem', color: 'var(--text-secondary)', fontWeight: 'normal' }}>Agent</th>
                 <th style={{ padding: '0.75rem', color: 'var(--text-secondary)', fontWeight: 'normal', textAlign: 'center' }}>Lösta ärenden</th>
-                <th style={{ padding: '0.75rem', color: 'var(--text-secondary)', fontWeight: 'normal', textAlign: 'right' }}>Snittid per ärende</th>
+                <th style={{ padding: '0.75rem', color: 'var(--text-secondary)', fontWeight: 'normal', textAlign: 'right' }}>Snittid (inkl. kö)</th>
               </tr>
             </thead>
             <tbody>
@@ -372,7 +420,7 @@ export default function AdminDashboard() {
   const [stripeSecret, setStripeSecret] = useState('');
   const [stripeWebhook, setStripeWebhook] = useState('');
   const [stripePriceId, setStripePriceId] = useState('');
-  const [membersList, setMembersList] = useState<{ id: string, email: string, is_banned: boolean, is_vip: boolean, is_admin: boolean, chat_agent: boolean, handles_chat: boolean, handles_email: boolean, handles_info: boolean, prio_chat: number, prio_email: number, prio_info: number, created_at: string, last_sign_in_at: string, is_unconfirmed: boolean }[]>([]);
+  const [membersList, setMembersList] = useState<AdminUserRow[]>([]);
   const [memberSearch, setMemberSearch] = useState('');
   const [stats, setStats] = useState<{ 
     total_members: number, 
@@ -417,19 +465,17 @@ export default function AdminDashboard() {
   const [funnelPeriod, setFunnelPeriod] = useState<FunnelPeriod>('30d');
   const [funnelData, setFunnelData] = useState<Record<string, number>>({});
   const [funnelLoading, setFunnelLoading] = useState(false);
+  const [funnelError, setFunnelError] = useState<string | null>(null);
+  const statsDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Presence – läses från Zustand (hanteras centralt i App.tsx)
   const presenceSessions = useStore(s => s.presenceSessions) as PresenceEntry[];
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(() => Date.now());
 
-  const STUCK_THRESHOLDS: Record<string, number> = {
-    '/': 5, '/demo': 8, '/register': 3, '/login': 2,
-  };
-
-  const stuckSessions = useMemo(() => presenceSessions.filter(s => {
-    const threshold = (STUCK_THRESHOLDS[s.page] ?? 10) * 60_000;
-    return Date.now() - new Date(s.page_entered_at).getTime() > threshold;
-  }), [presenceSessions, now]);
+  const stuckSessions = useMemo(
+    () => getStuckSessions(presenceSessions, now, AUTHENTICATED_STUCK_THRESHOLDS),
+    [presenceSessions, now]
+  );
 
   const uniqueUsers = useMemo(() =>
     new Set(presenceSessions.map(s => s.user_id)).size
@@ -455,7 +501,8 @@ export default function AdminDashboard() {
     try {
       const { data, error } = await supabase.rpc('admin_get_all_users');
       if (error) throw error;
-      setMembersList(data || []);
+      const rows = Array.isArray(data) ? (data as RawAdminUserRow[]) : [];
+      setMembersList(rows.map(normalizeAdminUserRow));
     } catch (e: unknown) {
       console.error("Kunde inte hämta medlemmar", e);
       setMsg('❌ Fel vid hämtning av användare: ' + (e instanceof Error ? e.message : JSON.stringify(e)));
@@ -464,37 +511,40 @@ export default function AdminDashboard() {
 
   const fetchFunnel = async (period: '7d' | '30d' | 'all') => {
     setFunnelLoading(true);
+    setFunnelError(null);
     try {
-      let query = supabase
-        .from('funnel_events')
-        .select('event, session_id');
-      
-      if (period !== 'all') {
-        const days = period === '7d' ? 7 : 30;
-        const from = new Date(Date.now() - days * 86400000).toISOString();
-        query = query.gte('created_at', from);
-      }
-      
-      const { data, error } = await query;
+      const p_days = period === '7d' ? 7 : period === '30d' ? 30 : null;
+      const { data, error } = await supabase.rpc('get_admin_funnel_stats', { p_days });
       if (error) throw error;
-      
-      // Räkna unika sessioner per event
-      const counts: Record<string, Set<string>> = {};
-      (data || []).forEach((row: { event: string; session_id: string }) => {
-        if (!counts[row.event]) counts[row.event] = new Set();
-        counts[row.event].add(row.session_id);
-      });
+
       const result: Record<string, number> = {};
-      Object.entries(counts).forEach(([k, v]) => { result[k] = v.size; });
+      if (Array.isArray(data)) {
+        for (const row of data as { event: string; unique_sessions: number | string }[]) {
+          result[row.event] = Number(row.unique_sessions) || 0;
+        }
+      }
       setFunnelData(result);
-    } catch (e) {
+    } catch (e: unknown) {
       console.error('Kunde inte hämta funnel-data', e);
+      setFunnelError(
+        e instanceof Error
+          ? e.message
+          : (typeof e === 'object' && e !== null && 'message' in e
+              ? String((e as { message: unknown }).message)
+              : 'Kunde inte hämta funnel-data.')
+      );
     } finally {
       setFunnelLoading(false);
     }
   };
 
-  useEffect(() => { fetchFunnel(funnelPeriod); }, [funnelPeriod]);
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) void fetchFunnel(funnelPeriod);
+    });
+    return () => { cancelled = true; };
+  }, [funnelPeriod]);
 
   // Tick var 10:e sekund för stuck-beräkning (ingen nätverkstrafik)
   useEffect(() => {
@@ -585,21 +635,41 @@ export default function AdminDashboard() {
   };
 
   useEffect(() => {
-    fetchMembersList();
-    fetchStats();
-    fetchContactSettings();
-    fetchStripeStatus();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      void fetchMembersList();
+      void fetchStats();
+      void fetchContactSettings();
+      void fetchStripeStatus();
+    });
+
+    const scheduleFetchStats = () => {
+      if (statsDebounceRef.current) {
+        clearTimeout(statsDebounceRef.current);
+      }
+      statsDebounceRef.current = setTimeout(() => {
+        statsDebounceRef.current = null;
+        fetchStats();
+      }, 1000);
+    };
 
     const channel = supabase.channel('admin_global_realtime')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'analytics' }, fetchStats)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'page_visits' }, scheduleFetchStats)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'demo_visits' }, scheduleFetchStats)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, () => {
-        fetchStats();
+        scheduleFetchStats();
         fetchMembersList();
       })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'households' }, fetchStats)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'households' }, scheduleFetchStats)
       .subscribe();
 
     return () => {
+      cancelled = true;
+      if (statsDebounceRef.current) {
+        clearTimeout(statsDebounceRef.current);
+        statsDebounceRef.current = null;
+      }
       supabase.removeChannel(channel);
     };
   }, []);
@@ -614,7 +684,7 @@ export default function AdminDashboard() {
       useStore.setState(s => ({ state: { ...s.state, paywallActive: !paywallActive } }));
       setMsg(paywallActive ? '✅ Betalväggen är nu AV.' : '🚨 Betalväggen är nu PÅ! Alla nya (och icke-VIP) kommer att tvingas betala.');
     } catch (e: unknown) {
-      setMsg('❌ Admin Fel: ' + (e instanceof Error ? e.message : ((e as any)?.message || JSON.stringify(e))));
+      setMsg('❌ Admin Fel: ' + getErrorMessage(e));
     } finally {
       setLoading(false);
     }
@@ -629,7 +699,7 @@ export default function AdminDashboard() {
       setLoginDemoEnabled(newValue);
       setMsg(newValue ? '✅ Demoläge på inloggningssidan är PÅ.' : '❌ Demoläge på inloggningssidan är AV.');
     } catch (e: unknown) {
-      setMsg('❌ Admin Fel: ' + (e instanceof Error ? e.message : ((e as any)?.message || JSON.stringify(e))));
+      setMsg('❌ Admin Fel: ' + getErrorMessage(e));
     } finally {
       setLoading(false);
     }
@@ -644,7 +714,7 @@ export default function AdminDashboard() {
       setMsg(isVip ? `📉 VIP-status borttagen för ${email}.` : `👑 ${email} har nu VIP-status!`);
       await fetchMembersList();
     } catch (e: unknown) {
-      setMsg('❌ Admin Fel: ' + (e instanceof Error ? e.message : ((e as any)?.message || JSON.stringify(e))));
+      setMsg('❌ Admin Fel: ' + getErrorMessage(e));
     } finally {
       setLoading(false);
     }
@@ -661,7 +731,7 @@ export default function AdminDashboard() {
       else setMsg(isAdmin ? `📉 Administratörsrättigheter borttagna för ${email}.` : `👑 ${email} är nu admin!`);
       await fetchMembersList();
     } catch (e: unknown) {
-      setMsg('❌ Admin Fel: ' + (e instanceof Error ? e.message : ((e as any)?.message || JSON.stringify(e))));
+      setMsg('❌ Admin Fel: ' + getErrorMessage(e));
     } finally {
       setLoading(false);
     }
@@ -679,7 +749,7 @@ export default function AdminDashboard() {
           setMsg(`🔒 Användaren har ${isBanned ? 'låsts upp' : 'blockerats'}.`);
           await fetchMembersList();
         } catch (e: unknown) {
-          setMsg('❌ Admin Fel: ' + (e instanceof Error ? e.message : ((e as any)?.message || JSON.stringify(e))));
+          setMsg('❌ Admin Fel: ' + getErrorMessage(e));
         } finally {
           setLoading(false);
         }
@@ -705,7 +775,7 @@ export default function AdminDashboard() {
       setMsg(isChatAgent ? `💬 Kundservice avaktiverad för ${email}.` : `💬 ${email} kan nu jobba i kundservice!`);
       await fetchMembersList();
     } catch (e: unknown) {
-      setMsg('❌ Admin Fel: ' + (e instanceof Error ? e.message : ((e as any)?.message || JSON.stringify(e))));
+      setMsg('❌ Admin Fel: ' + getErrorMessage(e));
     } finally {
       setLoading(false);
     }
@@ -728,7 +798,7 @@ export default function AdminDashboard() {
       setMsg(`💬 Kö-behörigheter uppdaterade för ${email}.`);
       await fetchMembersList();
     } catch (e: unknown) {
-      setMsg('❌ Admin Fel: ' + (e instanceof Error ? e.message : ((e as any)?.message || JSON.stringify(e))));
+      setMsg('❌ Admin Fel: ' + getErrorMessage(e));
     } finally {
       setLoading(false);
     }
@@ -748,7 +818,7 @@ export default function AdminDashboard() {
           await fetchMembersList();
           await fetchStats();
         } catch (e: unknown) {
-          setMsg('❌ Admin Fel: ' + (e instanceof Error ? e.message : ((e as any)?.message || JSON.stringify(e))));
+          setMsg('❌ Admin Fel: ' + getErrorMessage(e));
         } finally {
           setLoading(false);
         }
@@ -757,19 +827,34 @@ export default function AdminDashboard() {
   };
 
   const handleSaveSecrets = async () => {
+    const validation = validateStripeSecretInputs({
+      secretKey: stripeSecret,
+      webhookSecret: stripeWebhook,
+      priceId: stripePriceId,
+    });
+    if (!validation.ok) {
+      setMsg('❌ ' + validation.error);
+      return;
+    }
+
     setLoading(true);
     try {
-      if (stripeSecret) await supabase.rpc('set_admin_secret', { secret_key: 'STRIPE_SECRET_KEY', secret_value: stripeSecret });
-      if (stripeWebhook) await supabase.rpc('set_admin_secret', { secret_key: 'STRIPE_WEBHOOK_SECRET', secret_value: stripeWebhook });
-      if (stripePriceId) await supabase.rpc('set_admin_secret', { secret_key: 'STRIPE_PRICE_ID', secret_value: stripePriceId });
-      
+      const { error } = await supabase.rpc('set_stripe_secrets', validation.payload);
+      if (error) throw error;
+
       setMsg('🔒 Hemligheterna har nu sparats djupt ner i kassavalvet!');
       setStripeSecret('');
       setStripeWebhook('');
       setStripePriceId('');
       await fetchStripeStatus();
     } catch (e: unknown) {
-      setMsg('❌ Kunde inte spara nycklar: ' + (e instanceof Error ? e.message : String(e)));
+      const errMessage =
+        e instanceof Error
+          ? e.message
+          : (typeof e === 'object' && e !== null && 'message' in e
+              ? String((e as { message: unknown }).message)
+              : String(e));
+      setMsg('❌ Kunde inte spara nycklar: ' + errMessage);
     } finally {
       setLoading(false);
     }
@@ -1033,6 +1118,11 @@ export default function AdminDashboard() {
 
         {funnelLoading ? (
           <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '2rem' }}>Laddar funnel-data...</div>
+        ) : funnelError ? (
+          <div style={{ padding: '1rem', background: 'rgba(244,63,94,0.1)', border: '1px solid rgba(244,63,94,0.3)', borderRadius: '0.75rem', color: '#fca5a5', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
+            <span>❌ Kunde inte ladda funnel-data: {funnelError}</span>
+            <button onClick={() => fetchFunnel(funnelPeriod)} style={{ padding: '0.35rem 0.75rem', borderRadius: '0.5rem', border: 'none', background: '#f43f5e', color: '#fff', cursor: 'pointer', fontWeight: 600 }}>Försök igen</button>
+          </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
             {FUNNEL_STEPS.map((step, i) => {
@@ -1378,6 +1468,7 @@ export default function AdminDashboard() {
           disabled={loading || (!stripeSecret && !stripeWebhook && !stripePriceId)}
           style={{ width: '100%', padding: '1rem', background: '#f43f5e', color: '#fff', border: 'none', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold' }}
         >
+          {loading ? 'Sparar nycklar...' : '🔒 Spara Stripe-nycklar'}
         </button>
       </div>
 
@@ -1401,10 +1492,27 @@ export default function AdminDashboard() {
             style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'rgba(0,0,0,0.2)', color: '#fff', marginBottom: '1rem', boxSizing: 'border-box' }}
           />
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-            {membersList
-              .filter(m => adminTab === 'unconfirmed_users' ? m.is_unconfirmed : !m.is_unconfirmed)
-              .filter(m => m.email.toLowerCase().includes(memberSearch.toLowerCase()))
-              .map(m => (
+            {(() => {
+              const tabMembers = membersList.filter(m =>
+                adminTab === 'unconfirmed_users' ? m.is_unconfirmed : !m.is_unconfirmed
+              );
+              const filteredMembers = tabMembers.filter(m =>
+                m.email.toLowerCase().includes(memberSearch.trim().toLowerCase())
+              );
+
+              if (filteredMembers.length === 0) {
+                return (
+                  <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '2rem' }}>
+                    {memberSearch.trim()
+                      ? 'Inga användare matchade din sökning.'
+                      : 'Inga medlemmar hittades.'}
+                  </div>
+                );
+              }
+
+              return filteredMembers.map(m => {
+                const { lastActiveAt, lastSignInAt } = resolveLastActivity(m.last_seen_at, m.last_sign_in_at);
+                return (
               <div key={m.id} style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', background: 'rgba(255,255,255,0.05)', padding: '1rem', borderRadius: '8px', borderLeft: m.is_banned ? '4px solid #f43f5e' : '4px solid rgba(99,102,241,0.4)' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
                   <div>
@@ -1412,7 +1520,10 @@ export default function AdminDashboard() {
                       {m.email} {m.is_banned && '(BLOCKERAD)'}
                     </div>
                     <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
-                      Senast inloggad: {m.last_sign_in_at ? new Date(m.last_sign_in_at).toLocaleString('sv-SE') : 'Aldrig'}
+                      Senast aktiv: {lastActiveAt ? new Date(lastActiveAt).toLocaleString('sv-SE') : 'Aldrig'}
+                    </div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', opacity: 0.8 }}>
+                      Senast inloggad: {lastSignInAt ? new Date(lastSignInAt).toLocaleString('sv-SE') : 'Aldrig'}
                     </div>
                   </div>
                   {(m.is_vip || m.is_admin || m.chat_agent) && (
@@ -1482,8 +1593,9 @@ export default function AdminDashboard() {
                   )}
                 </div>
               </div>
-            ))}
-            {membersList.length === 0 && <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '2rem' }}>Inga medlemmar hittades.</div>}
+                );
+              });
+            })()}
           </div>
         </div>
       )}

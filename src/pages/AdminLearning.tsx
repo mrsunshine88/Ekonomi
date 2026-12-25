@@ -1,5 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '../supabase';
+import { useAuth } from '../AuthContext';
 
 interface Candidate {
   normalized_name: string;
@@ -16,39 +17,50 @@ const CATEGORY_LABELS: Record<string, string> = {
 };
 
 export default function AdminLearning() {
+  const { isAdmin, loading: authLoading } = useAuth();
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [loading, setLoading] = useState(true);
-  const [isAdmin, setIsAdmin] = useState<boolean | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [approving, setApproving] = useState<string | null>(null);
   const [confirmCandidate, setConfirmCandidate] = useState<Candidate | null>(null);
   const [rejectCandidate, setRejectCandidate] = useState<Candidate | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [editCategory, setEditCategory] = useState<string>('');
 
-  const checkAdminAndLoadData = async () => {
+  const loadCandidates = useCallback(async () => {
+    if (!isAdmin) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
+    setLoadError(null);
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) { setIsAdmin(false); setLoading(false); return; }
-
       const { data, error } = await supabase
         .from('global_learning_candidates_view')
         .select('*')
         .order('household_count', { ascending: false });
 
-      if (error) { setIsAdmin(false); }
-      else { setIsAdmin(true); setCandidates(data || []); }
-    } catch (e) {
+      if (error) {
+        setLoadError(error.message || 'Kunde inte hämta inlärningskandidater.');
+      } else {
+        setCandidates(data || []);
+      }
+    } catch (e: unknown) {
       console.error(e);
-      setIsAdmin(false);
+      setLoadError(e instanceof Error ? e.message : 'Nätverksfel vid hämtning av inlärningsdata.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [isAdmin]);
 
   useEffect(() => {
-    checkAdminAndLoadData();
-  }, []);
+    if (authLoading) return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) void loadCandidates();
+    });
+    return () => { cancelled = true; };
+  }, [authLoading, loadCandidates]);
 
   const triggerApprove = (candidate: Candidate) => {
     setConfirmCandidate(candidate);
@@ -80,8 +92,8 @@ export default function AdminLearning() {
           c.transaction_direction === candidate.transaction_direction &&
           c.category === candidate.category)
       ));
-    } catch (e: any) {
-      setErrorMsg('Kunde inte godkänna: ' + e.message);
+    } catch (e: unknown) {
+      setErrorMsg('Kunde inte godkänna: ' + (e instanceof Error ? e.message : String(e)));
     } finally {
       setApproving(null);
     }
@@ -106,14 +118,14 @@ export default function AdminLearning() {
           c.transaction_direction === candidate.transaction_direction &&
           c.category === candidate.category)
       ));
-    } catch (e: any) {
-      setErrorMsg('Kunde inte neka: ' + e.message);
+    } catch (e: unknown) {
+      setErrorMsg('Kunde inte neka: ' + (e instanceof Error ? e.message : String(e)));
     } finally {
       setApproving(null);
     }
   };
 
-  if (loading) {
+  if (authLoading || loading) {
     return (
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '40vh' }}>
         <div style={{ textAlign: 'center', color: 'var(--text-secondary)' }}>
@@ -146,7 +158,7 @@ export default function AdminLearning() {
             🧠 Global Inlärning
           </h1>
           <button
-            onClick={checkAdminAndLoadData}
+            onClick={loadCandidates}
             style={{ flexShrink: 0, padding: '0.4rem 0.8rem', fontSize: '0.8rem', background: 'var(--surface-color)', color: 'var(--text-secondary)', border: '1px solid var(--border-color)', borderRadius: '0.5rem', cursor: 'pointer' }}
           >
             🔄 Uppdatera
@@ -156,6 +168,31 @@ export default function AdminLearning() {
           Konsensusmotor — godkänn kandidater som globala systemregler
         </p>
       </div>
+
+      {loadError && (
+        <div style={{
+          background: 'rgba(239,68,68,0.1)',
+          border: '1px solid rgba(239,68,68,0.35)',
+          borderRadius: '0.85rem',
+          padding: '1rem 1.25rem',
+          marginBottom: '1.25rem',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '1rem',
+          flexWrap: 'wrap',
+        }}>
+          <div style={{ color: '#fca5a5', fontSize: '0.9rem' }}>
+            <strong>Kunde inte ladda inlärningsdata:</strong> {loadError}
+          </div>
+          <button
+            onClick={loadCandidates}
+            style={{ padding: '0.45rem 0.9rem', fontSize: '0.85rem', fontWeight: 600, background: '#ef4444', color: '#fff', border: 'none', borderRadius: '0.5rem', cursor: 'pointer' }}
+          >
+            🔄 Försök igen
+          </button>
+        </div>
+      )}
 
       {/* Statistik-chips */}
       <div style={{ display: 'flex', gap: '0.75rem', marginBottom: '1.25rem', flexWrap: 'wrap' }}>

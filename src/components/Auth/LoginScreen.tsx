@@ -8,7 +8,7 @@ export default function LoginScreen() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [isLogin, setIsLogin] = useState(true);
+  const [isLogin, setIsLogin] = useState(() => localStorage.getItem('smartEkonomi_openRegister') !== 'true');
   const [isForgotPassword, setIsForgotPassword] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -17,11 +17,10 @@ export default function LoginScreen() {
   const [paywallActive, setPaywallActive] = useState(false);
   const startDemo = useStore(s => s.startDemo);
 
-  // Öppna register-fliken direkt om vi kom från demo-bannern
+  // Rensa demo-flaggan och logga funnel-event om vi kom från demo-bannern
   useEffect(() => {
     if (localStorage.getItem('smartEkonomi_openRegister') === 'true') {
       localStorage.removeItem('smartEkonomi_openRegister');
-      setIsLogin(false);
       trackFunnelEvent('register_start', { source: 'demo_banner' });
     }
   }, []);
@@ -111,6 +110,7 @@ export default function LoginScreen() {
         }
 
         if (data?.user) {
+          trackFunnelEvent('register_complete', { source: 'login_screen' });
           if (data.session) {
             // SE-058: Skapa bara profil från klienten när vi har autentiserad session;
             // vid e-postbekräftelse (session === null) skapas profilen av DB-triggern handle_new_user.
