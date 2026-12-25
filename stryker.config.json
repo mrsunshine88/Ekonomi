@@ -6,7 +6,7 @@
   },
   "checkers": [],
   "mutate": [
-    "src/adminHelpers.ts"
+    "src/utils/supportHelpers.ts"
   ],
   "coverageAnalysis": "perTest",
   "timeoutMS": 3000,

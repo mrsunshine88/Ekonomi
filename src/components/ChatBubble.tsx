@@ -6,7 +6,7 @@ export default function ChatBubble() {
   const { user } = useAuth();
   const [chatGlobalOpen, setChatGlobalOpen] = useState(false);
   const [isOpen, setIsOpen] = useState(false);
-  const [visitorId, setVisitorId] = useState<string | null>(null);
+  const [visitorId, setVisitorId] = useState<string | null>(() => localStorage.getItem('visitor_session_id'));
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [sessionStatus, setSessionStatus] = useState<'waiting' | 'assigned' | 'active' | 'closed' | null>(null);
   const [messages, setMessages] = useState<any[]>([]);
@@ -58,19 +58,19 @@ export default function ChatBubble() {
     if (isOpen) setUnreadCount(0);
   }, [isOpen]);
 
-  // Sync visitorId from localStorage
+  // SE-089: Polla bara tills visitor_session_id hittats (stoppa intervallet direkt!)
   useEffect(() => {
-    const id = localStorage.getItem('visitor_session_id');
-    setVisitorId(id);
-    
+    if (userId || visitorId) return;
+
     const interval = setInterval(() => {
       const currentId = localStorage.getItem('visitor_session_id');
-      if (currentId && !visitorId) {
+      if (currentId) {
         setVisitorId(currentId);
+        clearInterval(interval);
       }
     }, 1000);
     return () => clearInterval(interval);
-  }, [visitorId]);
+  }, [userId, visitorId]);
 
   // Scroll to bottom when messages change
   useEffect(() => {
@@ -206,16 +206,15 @@ export default function ChatBubble() {
     const generationAtStart = chatGenerationRef.current;
 
     const fetchQueue = async () => {
-      const { data: mySession } = await supabase.from('chat_sessions').select('created_at').eq('id', sessionId).single();
+      // SE-082: Använd SECURITY DEFINER-RPC för exakt chatt-köplats (exkluderar mejlärenden och RLS-luckor)
+      const { data, error } = await supabase.rpc('get_chat_queue_position', {
+        p_session_id: sessionId,
+      });
       if (cancelled || chatGenerationRef.current !== generationAtStart) return;
-      if (mySession) {
-        const { count } = await supabase
-          .from('chat_sessions')
-          .select('*', { count: 'exact', head: true })
-          .eq('status', 'waiting')
-          .lt('created_at', mySession.created_at);
-        if (cancelled || chatGenerationRef.current !== generationAtStart) return;
-        if (count !== null) setQueuePosition(count + 1);
+      if (!error && typeof data === 'number' && Number.isFinite(data)) {
+        setQueuePosition(data);
+      } else {
+        setQueuePosition(null);
       }
     };
 
@@ -366,18 +365,22 @@ export default function ChatBubble() {
             <div style={{ display: 'flex', gap: '15px', alignItems: 'center' }}>
               <button onClick={() => setIsOpen(false)} title="Minimera" style={{ background: 'none', border: 'none', color: 'white', cursor: 'pointer', fontSize: '1.5rem', lineHeight: '10px', paddingBottom: '8px' }}>_</button>
               <button onClick={async () => {
+                if (verifyTimerRef.current !== null) {
+                  clearTimeout(verifyTimerRef.current);
+                  verifyTimerRef.current = null;
+                }
                 if (sessionId && sessionStatus !== 'closed') {
-                  // Skicka ett meddelande om att kunden lämnat chatten, men stäng inte sessionen för agenten
-                  await supabase.from('chat_messages').insert({
-                    session_id: sessionId,
-                    sender_type: 'user',
-                    message: '👋 *Kunden har stängt chatten*'
+                  // SE-082: Stänger väntande/tilldelad session i DB (undviker dubbla köärenden) eller loggar avslut i aktiv chatt
+                  await supabase.rpc('close_customer_chat_session', {
+                    p_session_id: sessionId,
+                    p_visitor_id: !userId ? visitorId : null,
                   });
                 }
                 sessionOwnerRef.current = { sessionId: null, userId: null };
                 setSessionId(null);
                 setSessionStatus(null);
                 setMessages([]);
+                setQueuePosition(null);
                 setIsOpen(false);
               }} title="Avsluta chatt" style={{ background: 'none', border: 'none', color: 'white', cursor: 'pointer', fontSize: '1.2rem' }}>✕</button>
             </div>
@@ -391,9 +394,9 @@ export default function ChatBubble() {
               </div>
             ) : (
               messages.map(msg => {
-                const isSystem = msg.message.startsWith('🤖');
+                const isSystem = msg.sender_type === 'system' || msg.message.startsWith('🤖');
                 return (
-                  <div key={msg.id} style={{ 
+                  <div key={msg.id} data-sender-type={isSystem ? 'system' : msg.sender_type} style={{ 
                     alignSelf: msg.sender_type === 'user' ? 'flex-end' : 'flex-start',
                     background: msg.sender_type === 'user' ? 'var(--accent-color)' : (isSystem ? 'rgba(99, 102, 241, 0.15)' : 'rgba(255,255,255,0.1)'),
                     color: msg.sender_type === 'user' ? 'white' : 'var(--text-primary)',
@@ -410,7 +413,7 @@ export default function ChatBubble() {
                     {isSystem ? (
                       <>
                         <span style={{ fontSize: '1.2rem', flexShrink: 0, lineHeight: 1 }}>🤖</span>
-                        <span style={{ lineHeight: 1.4 }}>{msg.message.replace('🤖 ', '')}</span>
+                        <span style={{ lineHeight: 1.4 }}>{msg.message.replace(/^🤖\s*/, '')}</span>
                       </>
                     ) : (
                       msg.message

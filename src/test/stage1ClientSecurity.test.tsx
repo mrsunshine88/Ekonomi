@@ -20,6 +20,7 @@ const mockChannelOn = vi.fn();
 const mockChannelSubscribe = vi.fn();
 const mockChannel = vi.fn();
 const mockFrom = vi.fn();
+const mockRpc = vi.fn();
 const mockSignUp = vi.fn();
 const mockSignInWithPassword = vi.fn();
 const mockResetPasswordForEmail = vi.fn();
@@ -28,6 +29,7 @@ const mockGetSession = vi.fn();
 vi.mock('../supabase', () => ({
   supabase: {
     from: (...args: unknown[]) => mockFrom(...args),
+    rpc: (...args: unknown[]) => mockRpc(...args),
     channel: (...args: unknown[]) => mockChannel(...args),
     removeChannel: (...args: unknown[]) => mockRemoveChannel(...args),
     auth: {
@@ -78,6 +80,7 @@ describe('Etapp 1 – Klient- & Integritetssäkerhet (SE-088, SE-038, SE-073, SE
     mockChannelOn.mockReturnValue(chObj);
     mockChannelSubscribe.mockReturnValue(chObj);
     mockChannel.mockReturnValue(chObj);
+    mockRpc.mockResolvedValue({ data: null, error: null });
   });
 
   afterEach(() => {
@@ -232,13 +235,20 @@ describe('Etapp 1 – Klient- & Integritetssäkerhet (SE-088, SE-038, SE-073, SE
       const USER_A = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', email: 'a@example.test' };
       const USER_B = { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', email: 'b@example.test' };
 
-      let resolveQueueCountA!: (val: { count: number; error: null }) => void;
-      const queueCountPromiseA = new Promise<{ count: number; error: null }>((res) => {
-        resolveQueueCountA = res;
+      let resolveQueuePosA!: (val: { data: number; error: null }) => void;
+      const queuePosPromiseA = new Promise<{ data: number; error: null }>((res) => {
+        resolveQueuePosA = res;
       });
       // User B:s egen köfråga förblir pågående så en läckt setQueuePosition(5) från User A
       // skulle omedelbart rendera "Din köplats är 5." i User B:s väntande session!
-      const pendingQueueCountPromiseB = new Promise<{ count: number; error: null }>(() => {});
+      const pendingQueuePosPromiseB = new Promise<{ data: number; error: null }>(() => {});
+
+      mockRpc.mockImplementation((name: string, args?: { p_session_id?: string }) => {
+        if (name === 'get_chat_queue_position') {
+          return args?.p_session_id === 'sess-waiting-a' ? queuePosPromiseA : pendingQueuePosPromiseB;
+        }
+        return Promise.resolve({ data: null, error: null });
+      });
 
       mockAuthState.user = USER_A;
 
@@ -253,35 +263,15 @@ describe('Etapp 1 – Klient- & Integritetssäkerhet (SE-088, SE-038, SE-073, SE
         }
         if (table === 'chat_sessions') {
           let filteredUserId: string | null = null;
-          let filteredSessionId: string | null = null;
-          let isHeadCount = false;
-          let ltCreatedAt: string | null = null;
           const b: Record<string, unknown> = {
-            select: (_cols: string, opts?: { head?: boolean }) => {
-              if (opts?.head) isHeadCount = true;
-              return b;
-            },
+            select: () => b,
             in: () => b,
             order: () => b,
             limit: () => b,
-            lt: (_col: string, val: string) => {
-              ltCreatedAt = val;
-              if (isHeadCount) {
-                return ltCreatedAt === '2026-01-01T10:00:00Z' ? queueCountPromiseA : pendingQueueCountPromiseB;
-              }
-              return b;
-            },
             eq: (col: string, val: string) => {
               if (col === 'user_id') filteredUserId = val;
-              if (col === 'id') filteredSessionId = val;
               return b;
             },
-            single: async () => ({
-              data: {
-                created_at: filteredSessionId === 'sess-waiting-a' ? '2026-01-01T10:00:00Z' : '2026-01-01T11:00:00Z',
-              },
-              error: null,
-            }),
             maybeSingle: async () => {
               if (filteredUserId === USER_A.id) {
                 return { data: { id: 'sess-waiting-a', status: 'waiting' }, error: null };
@@ -325,10 +315,10 @@ describe('Etapp 1 – Klient- & Integritetssäkerhet (SE-088, SE-038, SE-073, SE
       // Verifiera att ingen ny kanal skapades för User A:s sess-waiting-a under kontobytet
       expect(mockChannel.mock.calls.some((c) => String(c[0]).includes('sess-waiting-a'))).toBe(false);
 
-      // Öppna User B:s väntande chatt och lös upp User A:s gamla kö-query (count=4 -> plats 5)
+      // Öppna User B:s väntande chatt och lös upp User A:s gamla kö-RPC (plats 5)
       const bubbleBtnB = await screen.findByRole('button', { name: '💬' });
       fireEvent.click(bubbleBtnB);
-      resolveQueueCountA({ count: 4, error: null });
+      resolveQueuePosA({ data: 5, error: null });
       await new Promise((r) => setTimeout(r, 30));
 
       // Om skyddet i fetchQueue saknats skulle User B (som har status === 'waiting') visa "Din köplats är 5."

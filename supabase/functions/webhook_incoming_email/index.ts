@@ -49,31 +49,19 @@ serve(async (req) => {
   try {
     const supabaseClient = createClient(supabaseUrl, supabaseServiceKey)
 
-    const { data: session, error: sessionError } = await supabaseClient
-      .from('chat_sessions')
-      .insert({
-        ticket_type: 'email',
-        customer_email: parsed.fromEmail,
-        inbound_address: parsed.toEmail,
-        email_subject: parsed.subject,
-        status: 'waiting',
-      })
-      .select()
-      .single()
+    // SE-014: Skapa ärende + meddelande i en enda atomär DB-transaktion innan auto-assign
+    const { data, error } = await supabaseClient.rpc('ingest_incoming_email_ticket', {
+      p_from_email: parsed.fromEmail,
+      p_to_email: parsed.toEmail,
+      p_subject: parsed.subject,
+      p_body: parsed.body,
+    })
 
-    if (sessionError) throw sessionError
+    if (error || !data?.session_id) {
+      throw error ?? new Error('Atomic email ingest returned no session_id')
+    }
 
-    const { error: msgError } = await supabaseClient
-      .from('chat_messages')
-      .insert({
-        session_id: session.id,
-        sender_type: 'visitor',
-        message: parsed.body,
-      })
-
-    if (msgError) throw msgError
-
-    return new Response(JSON.stringify({ success: true, session_id: session.id }), {
+    return new Response(JSON.stringify({ success: true, session_id: data.session_id }), {
       headers: { 'Content-Type': 'application/json' },
       status: 200,
     })

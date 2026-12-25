@@ -1,13 +1,20 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { supabase } from '../supabase';
 import { useAuth } from '../AuthContext';
 import { SUPPORT_EMAIL, INFO_EMAIL } from '../constants';
+import { formatQueueWaitTime } from '../adminHelpers';
+import {
+  computeRemainingCooldownSeconds,
+  extractCustomerEmailQuote,
+  formatEmailReplySubject,
+  normalizeAcceptedSession,
+} from '../utils/supportHelpers';
 
 // Hjälpfunktion för Push-prenumeration
 function urlBase64ToUint8Array(base64String: string) {
   const padding = '='.repeat((4 - base64String.length % 4) % 4);
   const base64 = (base64String + padding)
-    .replace(/\-/g, '+')
+    .replace(/-/g, '+')
     .replace(/_/g, '/');
   
   const rawData = window.atob(base64);
@@ -47,14 +54,23 @@ interface ChatMessage {
 }
 
 export default function SupportView() {
-  const { user } = useAuth();
+  const { user, session } = useAuth();
 
   // Agent-status
   const [agentStatus, setAgentStatus] = useState<AgentStatusType>('offline');
+  const agentStatusRef = useRef<AgentStatusType>('offline');
+  const accessTokenRef = useRef<string | null>(session?.access_token ?? null);
+  const cooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showAbsenceMenu, setShowAbsenceMenu] = useState(false);
 
+  const updateAgentStatus = useCallback((next: AgentStatusType) => {
+    agentStatusRef.current = next;
+    setAgentStatus(next);
+  }, []);
 
-  // Kö (nu dold i UI)
+  useEffect(() => {
+    accessTokenRef.current = session?.access_token ?? null;
+  }, [session?.access_token]);
 
   // Aktiv chatt
   const [activeSession, setActiveSession] = useState<ChatSession | null>(null);
@@ -65,28 +81,54 @@ export default function SupportView() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [cooldown, setCooldown] = useState(() => {
     const storedEnd = localStorage.getItem('cooldown_end');
-    if (storedEnd) {
-      const remaining = Math.ceil((parseInt(storedEnd, 10) - Date.now()) / 1000);
-      return remaining > 0 ? remaining : 0;
-    }
-    return 0;
+    return computeRemainingCooldownSeconds(storedEnd ? parseInt(storedEnd, 10) : null, Date.now());
   });
-  const [, setSessionTick] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const startCooldown = (secs: number) => {
+  const [statusUpdatedAt, setStatusUpdatedAt] = useState<string | null>(null);
+
+  const clearCooldownTimer = useCallback(() => {
+    if (cooldownTimerRef.current !== null) {
+      clearTimeout(cooldownTimerRef.current);
+      cooldownTimerRef.current = null;
+    }
+  }, []);
+
+  const releaseCooldownInDb = useCallback(async () => {
+    if (!user?.id || agentStatusRef.current !== 'cooldown') return;
+    const { error } = await supabase.rpc('agent_set_status', { new_status: 'available' });
+    if (!error && agentStatusRef.current === 'cooldown') {
+      updateAgentStatus('available');
+      setStatusUpdatedAt(new Date().toISOString());
+    }
+  }, [user?.id, updateAgentStatus]);
+
+  const startCooldown = useCallback((secs: number) => {
+    clearCooldownTimer();
     if (secs > 0) {
       localStorage.setItem('cooldown_end', (Date.now() + secs * 1000).toString());
       setCooldown(secs);
+      cooldownTimerRef.current = setTimeout(() => {
+        cooldownTimerRef.current = null;
+        localStorage.removeItem('cooldown_end');
+        setCooldown(0);
+        void releaseCooldownInDb();
+      }, secs * 1000);
     } else {
       localStorage.removeItem('cooldown_end');
       setCooldown(0);
     }
-  };
-  const [statusUpdatedAt, setStatusUpdatedAt] = useState<string | null>(null);
+  }, [clearCooldownTimer, releaseCooldownInDb]);
   
-  const [notificationsEnabled, setNotificationsEnabled] = useState(false);
-  const [agentSignatureFirst, setAgentSignatureFirst] = useState('');
-  const [agentSignatureLast, setAgentSignatureLast] = useState('');
+  const [notificationsEnabled, setNotificationsEnabled] = useState(
+    () => localStorage.getItem('chat_notifications') === 'true'
+  );
+  const [agentSignatureFirst, setAgentSignatureFirst] = useState(
+    () => localStorage.getItem('agent_signature_first') || ''
+  );
+  const [agentSignatureLast, setAgentSignatureLast] = useState(
+    () => localStorage.getItem('agent_signature_last') || ''
+  );
   const [showSignatureModal, setShowSignatureModal] = useState(false);
 
   // Nytt e-postmeddelande
@@ -99,12 +141,10 @@ export default function SupportView() {
   const [toastMessage, setToastMessage] = useState('');
 
   useEffect(() => {
-    setNotificationsEnabled(localStorage.getItem('chat_notifications') === 'true');
-    const savedSignatureFirst = localStorage.getItem('agent_signature_first');
-    const savedSignatureLast = localStorage.getItem('agent_signature_last');
-    if (savedSignatureFirst) setAgentSignatureFirst(savedSignatureFirst);
-    if (savedSignatureLast) setAgentSignatureLast(savedSignatureLast);
-  }, []);
+    return () => {
+      clearCooldownTimer();
+    };
+  }, [clearCooldownTimer]);
 
   // Förhindra scroll i bakgrunden när modaler är öppna (speciellt i mobilen)
   useEffect(() => {
@@ -119,22 +159,24 @@ export default function SupportView() {
   // Timers för andrum och aktiv chatt
   useEffect(() => {
     const timer = setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
       const storedEnd = localStorage.getItem('cooldown_end');
       if (storedEnd) {
-        const remaining = Math.ceil((parseInt(storedEnd, 10) - Date.now()) / 1000);
+        const remaining = computeRemainingCooldownSeconds(parseInt(storedEnd, 10), now);
         if (remaining > 0) {
           setCooldown(remaining);
         } else {
           setCooldown(0);
           localStorage.removeItem('cooldown_end');
+          void releaseCooldownInDb();
         }
       } else {
         setCooldown(0);
       }
-      setSessionTick(t => t + 1);
     }, 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [releaseCooldownInDb]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -165,12 +207,25 @@ export default function SupportView() {
         const { data: profile } = await supabase.from('profiles').select('email').eq('id', myActive.user_id).maybeSingle();
         if (profile) email = profile.email;
       }
-      setActiveSession({ ...myActive, profiles: myActive.user_id ? { email } : null } as ChatSession);
+      const nextSession = { ...myActive, profiles: myActive.user_id ? { email } : null } as ChatSession;
+      setActiveSession(prev => {
+        if (
+          prev &&
+          prev.id === nextSession.id &&
+          prev.status === nextSession.status &&
+          prev.updated_at === nextSession.updated_at &&
+          prev.email_subject === nextSession.email_subject &&
+          prev.profiles?.email === nextSession.profiles?.email
+        ) {
+          return prev;
+        }
+        return nextSession;
+      });
       
-      // Säkerhetskoll: om vi har ett ärende men inte är busy, bli busy.
-      if (agentStatus !== 'busy') {
+      // SE-077: Använd agentStatusRef (aldrig stale closure) så vi aldrig spammar UPDATE busy var 5:e sekund
+      if (agentStatusRef.current !== 'busy') {
         await supabase.from('agent_sessions').update({ status: 'busy' }).eq('agent_id', user.id);
-        setAgentStatus('busy');
+        updateAgentStatus('busy');
       }
 
       // Skicka en lokal notis till webbläsaren, men BARA EN GÅNG per ärende!
@@ -178,12 +233,12 @@ export default function SupportView() {
          if (lastNotifiedSessionId.current !== myActive.id) {
            lastNotifiedSessionId.current = myActive.id; // Markera som plingad
            
-           // 1. Datorns webbläsar-notis
+           // 1. Datorns webbläsar-notis (SE-081: rätt ikon /icon-192x192.png)
            if (localStorage.getItem('chat_notifications') === 'true' && 'Notification' in window && Notification.permission === 'granted') {
              try {
                new Notification('SmartAgent', {
                  body: myActive.ticket_type === 'email' ? 'Nytt e-postärende i kön! Öppna fliken för att svara.' : 'Ny chatt i kön! Öppna fliken för att svara.',
-                 icon: '/pwa-192x192.png'
+                 icon: '/icon-192x192.png'
                });
              } catch(err) {
                console.log('Notis blockerades:', err);
@@ -215,19 +270,6 @@ export default function SupportView() {
     }
   };
 
-  // Auto-timeout om man inte tar ett tilldelat ärende inom 60 sekunder
-  useEffect(() => {
-    let timeoutId: ReturnType<typeof setTimeout>;
-    if (activeSession?.status === 'assigned') {
-      timeoutId = setTimeout(() => {
-        handleSetStatus('other_absence');
-      }, 60000);
-    }
-    return () => clearTimeout(timeoutId);
-  }, [activeSession?.status]);
-
-
-
   // Hämta min egen agent-status vid mount
   useEffect(() => {
     if (!user) return;
@@ -252,8 +294,25 @@ export default function SupportView() {
         .eq('agent_id', user.id)
         .maybeSingle();
       if (data) {
-        setAgentStatus(data.status as any);
+        const dbStatus = data.status as AgentStatusType;
+        updateAgentStatus(dbStatus);
         setStatusUpdatedAt(data.updated_at);
+
+        // SE-078: F5/remount under cooldown — återställ till available i DB om tiden löpt ut, annars återuppta spårad timer
+        if (dbStatus === 'cooldown') {
+          const storedEnd = localStorage.getItem('cooldown_end');
+          const remaining = computeRemainingCooldownSeconds(
+            storedEnd ? parseInt(storedEnd, 10) : null,
+            Date.now()
+          );
+          if (remaining > 0) {
+            startCooldown(remaining);
+          } else {
+            localStorage.removeItem('cooldown_end');
+            setCooldown(0);
+            await releaseCooldownInDb();
+          }
+        }
       }
       await checkAssignedSession();
     };
@@ -281,19 +340,40 @@ export default function SupportView() {
 
     // Realtime: agent-närvaro (synkar status mellan mobilen och datorn)
     const agentChannel = supabase.channel('support_agents')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'agent_sessions' }, (payload: any) => {
-        if (payload.new && payload.new.agent_id === user.id) {
-          setAgentStatus(payload.new.status);
-          setStatusUpdatedAt(payload.new.updated_at);
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'agent_sessions' }, (payload: { new?: { agent_id?: string; status?: AgentStatusType; updated_at?: string } }) => {
+        if (payload.new && payload.new.agent_id === user.id && payload.new.status) {
+          updateAgentStatus(payload.new.status);
+          if (payload.new.updated_at) setStatusUpdatedAt(payload.new.updated_at);
         }
       })
       .subscribe();
 
-    // Städa upp agent-session vid stängning av flik
+    // SE-089: Städa upp agent-session med keepalive-fetch vid flikstängning (undviker spök-agenter)
     const handleUnload = () => {
-      supabase.rpc('agent_disconnect');
+      const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
+      const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+      const token = accessTokenRef.current;
+      if (supabaseUrl && supabaseAnonKey && token) {
+        try {
+          void fetch(`${supabaseUrl}/rest/v1/rpc/agent_disconnect`, {
+            method: 'POST',
+            keepalive: true,
+            headers: {
+              'Content-Type': 'application/json',
+              apikey: supabaseAnonKey,
+              Authorization: `Bearer ${token}`,
+            },
+            body: '{}',
+          });
+          return;
+        } catch {
+          // Fallback nedan
+        }
+      }
+      void supabase.rpc('agent_disconnect');
     };
     window.addEventListener('beforeunload', handleUnload);
+    window.addEventListener('pagehide', handleUnload);
 
     return () => {
       supabase.removeChannel(queueChannel);
@@ -301,31 +381,37 @@ export default function SupportView() {
       clearInterval(syncInterval);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('beforeunload', handleUnload);
+      window.removeEventListener('pagehide', handleUnload);
     };
-  }, [user]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id]);
 
-  // Realtime: meddelanden i aktiv session
+  // SE-077: Bero ENBART på activeSession?.id så realtime-kanalen aldrig rivs & återskapas var 5:e sekund
+  const activeSessionId = activeSession?.id ?? null;
   useEffect(() => {
-    if (!activeSession) {
-      setMessages([]);
-      return;
+    let cancelled = false;
+    if (!activeSessionId) {
+      void Promise.resolve().then(() => {
+        if (!cancelled) setMessages([]);
+      });
+      return () => { cancelled = true; };
     }
-
     const fetchMessages = async () => {
       const { data } = await supabase
         .from('chat_messages')
         .select('*')
-        .eq('session_id', activeSession.id)
+        .eq('session_id', activeSessionId)
         .order('created_at', { ascending: true });
-      if (data) setMessages(data);
+      if (!cancelled && data) setMessages(data);
     };
-    fetchMessages();
+    void fetchMessages();
 
-    const channel = supabase.channel(`support_chat_${activeSession.id}`)
+    const channel = supabase.channel(`support_chat_${activeSessionId}`)
       .on('postgres_changes', {
         event: 'INSERT', schema: 'public', table: 'chat_messages',
-        filter: `session_id=eq.${activeSession.id}`
+        filter: `session_id=eq.${activeSessionId}`
       }, (payload: { new: ChatMessage }) => {
+        if (cancelled) return;
         setMessages(prev => {
           if (prev.some(m => m.id === payload.new.id)) return prev;
           return [...prev, payload.new];
@@ -333,8 +419,11 @@ export default function SupportView() {
       })
       .subscribe();
 
-    return () => { supabase.removeChannel(channel); };
-  }, [activeSession]);
+    return () => {
+      cancelled = true;
+      supabase.removeChannel(channel);
+    };
+  }, [activeSessionId]);
 
 
   // Koppla upp
@@ -342,30 +431,33 @@ export default function SupportView() {
     setConnectError('');
     const { error } = await supabase.rpc('agent_connect');
     if (error) {
-      setConnectError('⚠️ Kunde inte koppla upp. Har SQL-skriptet support_setup.sql körts i Supabase? Fel: ' + error.message);
+      setConnectError('⚠️ Kunde inte koppla upp. Har SQL-skriptet körts i Supabase? Fel: ' + error.message);
       return;
     }
-    setAgentStatus('available');
+    updateAgentStatus('available');
     setStatusUpdatedAt(new Date().toISOString());
   };
 
-  // Koppla från
+  // Koppla från (SE-074: atomär unclaim med next_agent_status='offline' så ärendet aldrig studsar tillbaka)
   const handleDisconnect = async () => {
+    startCooldown(0);
     if (activeSession) {
-      // Släpp tillbaka ärendet till kön via RPC för att kringgå RLS
-      const { error } = await supabase.rpc('unclaim_chat_session', { target_session_id: activeSession.id });
+      const { error } = await supabase.rpc('unclaim_chat_session', {
+        target_session_id: activeSession.id,
+        next_agent_status: 'offline',
+      });
       if (error) {
         console.error("Fel vid unclaim:", error);
       }
     }
     await supabase.rpc('agent_disconnect');
-    setAgentStatus('offline');
+    updateAgentStatus('offline');
     setStatusUpdatedAt(null);
     setActiveSession(null);
     await checkAssignedSession();
   };
 
-  // Ta emot ett tilldelat ärende
+  // Ta emot ett tilldelat ärende (SE-075: null-säker kontroll av data.id förhindrar React-krasch)
   const handleAcceptAssigned = async () => {
     if (!activeSession) return;
     
@@ -376,20 +468,21 @@ export default function SupportView() {
       p_first_name: firstName
     });
     
-    if (error || !data) {
+    const accepted = error ? null : normalizeAcceptedSession(data);
+    if (!accepted) {
        console.error("Fel vid accept_assigned:", error);
        alert("Ärendet kunde inte öppnas, eller togs av en annan agent.");
        setActiveSession(null);
-       setAgentStatus('available');
+       updateAgentStatus('available');
        await checkAssignedSession();
        return;
     }
     
     // Vi fick ett ärende, sätt det som aktivt
-    setActiveSession({...data, status: 'active'});
+    setActiveSession(accepted as ChatSession);
     
     // Auto-fill signature for email tickets
-    if (data.ticket_type === 'email') {
+    if (accepted.ticket_type === 'email') {
       const first = localStorage.getItem('agent_signature_first') || agentSignatureFirst;
       const last = localStorage.getItem('agent_signature_last') || agentSignatureLast;
       const sig = [first, last].filter(Boolean).join(' ');
@@ -409,9 +502,15 @@ export default function SupportView() {
           const registration = await navigator.serviceWorker.ready;
           const subscription = await registration.pushManager.getSubscription();
           if (subscription) {
+            const endpoint = subscription.endpoint;
             await subscription.unsubscribe();
             if (user?.email) {
-              await supabase.from('admin_push_subscriptions').delete().eq('admin_email', user.email);
+              // SE-081: Radera ENDAST aktuell enhets endpoint, inte agentens övriga enheter
+              await supabase
+                .from('admin_push_subscriptions')
+                .delete()
+                .eq('admin_email', user.email)
+                .filter('subscription->>endpoint', 'eq', endpoint);
             }
           }
         } catch (e) {
@@ -436,24 +535,32 @@ export default function SupportView() {
             }
             
             if (user?.email) {
+              const subJson = typeof subscription.toJSON === 'function' ? subscription.toJSON() : subscription;
               const { error } = await supabase.from('admin_push_subscriptions').insert({
                 admin_email: user.email,
-                subscription: subscription
+                subscription: subJson
               });
-              if (error) throw error;
+              // Ignorera bara 23505 (redan registrerad på exakt samma endpoint); alla andra fel avbryter!
+              if (error && error.code !== '23505') throw error;
             }
             
             setNotificationsEnabled(true);
             localStorage.setItem('chat_notifications', 'true');
           } catch (err: unknown) {
             console.error("Push subscription failed", err);
-            alert("Ett fel uppstod: " + ((err instanceof Error ? err.message : String(err)) || JSON.stringify(err)) + ". Om det står 'relation does not exist' måste du köra SQL-skriptet i Supabase.");
-            // Fallback
-            setNotificationsEnabled(true);
-            localStorage.setItem('chat_notifications', 'true');
+            const errMsg =
+              err instanceof Error
+                ? err.message
+                : (typeof err === 'object' && err !== null && 'message' in err
+                    ? String((err as { message: unknown }).message)
+                    : String(err));
+            alert("Kunde inte aktivera push-notiser: " + errMsg);
+            // SE-081: Sätt ALDRIG notificationsEnabled=true i catch vid misslyckad sparning!
+            setNotificationsEnabled(false);
+            localStorage.setItem('chat_notifications', 'false');
           }
         } else {
-          // Fallback to local notifications
+          // Fallback to local notifications when VAPID/PushManager is unavailable
           setNotificationsEnabled(true);
           localStorage.setItem('chat_notifications', 'true');
         }
@@ -464,8 +571,9 @@ export default function SupportView() {
   };
 
   const openNewEmailModal = () => {
-    if (agentStatus === 'available') {
-      handleSetStatus('post_work');
+    if (agentStatusRef.current === 'busy') return;
+    if (agentStatusRef.current === 'available') {
+      void handleSetStatus('post_work');
     }
     const first = localStorage.getItem('agent_signature_first') || agentSignatureFirst;
     const last = localStorage.getItem('agent_signature_last') || agentSignatureLast;
@@ -480,35 +588,19 @@ export default function SupportView() {
     setShowNewEmailModal(true);
   };
 
+  // SE-076: Atomär RPC skapar session + meddelande i samma transaktion innan status blir 'queued'
   const handleSendNewEmail = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newEmailTo.trim() || !newEmailSubject.trim() || !newEmailMessage.trim() || isSendingNewEmail) return;
     setIsSendingNewEmail(true);
     try {
-      const { data: session, error: sessionError } = await supabase
-        .from('chat_sessions')
-        .insert({
-          user_id: user?.id,
-          status: 'queued',
-          assigned_to: user?.id,
-          assigned_name: user?.email,
-          ticket_type: 'email',
-          inbound_address: newEmailFrom,
-          customer_email: newEmailTo.trim(),
-          email_subject: newEmailSubject.trim()
-        })
-        .select()
-        .single();
-      if (sessionError) throw sessionError;
-
-      const { error: msgError } = await supabase
-        .from('chat_messages')
-        .insert({
-          session_id: session.id,
-          sender_type: 'admin',
-          message: newEmailMessage.trim()
-        });
-      if (msgError) throw msgError;
+      const { error } = await supabase.rpc('create_outbound_email_ticket', {
+        p_from_address: newEmailFrom,
+        p_to_email: newEmailTo.trim(),
+        p_subject: newEmailSubject.trim(),
+        p_message: newEmailMessage.trim(),
+      });
+      if (error) throw error;
 
       setNewEmailTo('');
       setNewEmailSubject('');
@@ -556,10 +648,9 @@ export default function SupportView() {
     }
   };
 
-  // Stäng ärende
+  // Stäng ärende (SE-078: spårad cooldown-timer, avbryts vid nytt ärende/statusbyte/unmount)
   const handleClose = async () => {
     if (!activeSession) return;
-    // Stäng ärendet och sätt agenten till det osynliga "cooldown"-läget i databasen
     const { error } = await supabase.rpc('release_chat_session', { target_session_id: activeSession.id, next_status: 'cooldown' });
     if (error) {
       console.error('Misslyckades att stänga ärendet:', error);
@@ -567,34 +658,34 @@ export default function SupportView() {
       return;
     }
     setActiveSession(null);
-    setAgentStatus('cooldown');
+    updateAgentStatus('cooldown');
     setStatusUpdatedAt(new Date().toISOString());
     startCooldown(20);
-    
-    // Automatiskt byta status i databasen till 'available' efter 20 sekunder
-    setTimeout(async () => {
-      if (user?.id) {
-        const { data: dbAgent } = await supabase.from('agent_sessions').select('status').eq('agent_id', user.id).single();
-        if (dbAgent && dbAgent.status === 'cooldown') {
-          await supabase.from('agent_sessions').update({ status: 'available' }).eq('agent_id', user.id);
-          // setAgentStatus('available') kommer ske automatiskt via agentChannel
-        }
-      }
-    }, 20000);
     
     await checkAssignedSession();
   };
 
-  // Byt status (Efterarbete / Rast / Lunch)
+  // Byt status (SE-074: atomär unclaim med målstatus så ärendet aldrig studsar tillbaka till frånvarande agent)
   const handleSetStatus = async (newStatus: AgentStatusType) => {
     if (newStatus === 'offline') {
       await handleDisconnect();
       return;
     }
+    startCooldown(0);
     if (activeSession && activeSession.status === 'assigned') {
-      const { error } = await supabase.rpc('unclaim_chat_session', { target_session_id: activeSession.id });
-      if (error) console.error("Fel vid unclaim:", error);
+      const { error } = await supabase.rpc('unclaim_chat_session', {
+        target_session_id: activeSession.id,
+        next_agent_status: newStatus,
+      });
+      if (error) {
+        console.error("Fel vid unclaim:", error);
+        alert("Kunde inte byta status: " + error.message);
+        return;
+      }
       setActiveSession(null);
+      updateAgentStatus(newStatus);
+      setStatusUpdatedAt(new Date().toISOString());
+      return;
     }
     const { error: rpcError } = await supabase.rpc('agent_set_status', { new_status: newStatus });
     if (rpcError) {
@@ -602,28 +693,31 @@ export default function SupportView() {
       alert("Kunde inte byta status: " + rpcError.message);
       return;
     }
-    setAgentStatus(newStatus);
+    updateAgentStatus(newStatus);
     setStatusUpdatedAt(new Date().toISOString());
-    startCooldown(0);
   };
+
+  // Auto-timeout om man inte tar ett tilldelat ärende inom 60 sekunder
+  const handleSetStatusRef = useRef(handleSetStatus);
+  useEffect(() => {
+    handleSetStatusRef.current = handleSetStatus;
+  });
+  useEffect(() => {
+    if (activeSession?.status !== 'assigned') return;
+    const timeoutId = setTimeout(() => {
+      void handleSetStatusRef.current('other_absence');
+    }, 60000);
+    return () => clearTimeout(timeoutId);
+  }, [activeSession?.id, activeSession?.status]);
 
   // Formatera tid i kö
   const formatWait = (iso: string) => {
-    const secs = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
-    const m = Math.floor(secs / 60);
-    const s = secs % 60;
-    return `${m}:${String(s).padStart(2, '0')}`;
+    return formatQueueWaitTime(nowMs - Date.parse(iso));
   };
 
   const formatDuration = (isoStr: string | null) => {
     if (!isoStr) return '00:00';
-    const _now = Date.now(); // We accept the slight impurity here or we can use the interval tick
-    const secs = Math.floor((_now - new Date(isoStr).getTime()) / 1000);
-    const h = Math.floor(secs / 3600);
-    const m = Math.floor((secs % 3600) / 60);
-    const s = secs % 60;
-    if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    return formatQueueWaitTime(nowMs - Date.parse(isoStr));
   };
 
   const cleanEmail = (raw: string | null | undefined) => {
@@ -770,15 +864,16 @@ export default function SupportView() {
                 )}
               </div>
 
-              {/* Nytt mejl - Lila */}
+              {/* Nytt mejl - Lila (SE-083: inaktiverad när agent är busy) */}
               <button
                 onClick={openNewEmailModal}
+                disabled={agentStatus === 'busy'}
                 style={{
                   width: '76px', height: '76px', borderRadius: '50%',
                   background: 'rgba(255,255,255,0.03)',
                   border: `2px solid #8b5cf6`,
                   color: '#8b5cf6',
-                  cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  cursor: agentStatus === 'busy' ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center',
                   transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
                   opacity: agentStatus === 'busy' ? 0.3 : 1
                 }}
@@ -925,8 +1020,8 @@ export default function SupportView() {
                 borderBottom: '1px solid rgba(255,255,255,0.05)'
               }}>
                 <button
-                  onClick={(e) => handleSend(e as any)}
-                  disabled={isSending || !inputText.trim() || !(activeSession.customer_email || activeSession.profiles?.email) || !activeSession.email_subject}
+                  onClick={(e) => handleSend(e as unknown as React.FormEvent)}
+                  disabled={isSending || !inputText.trim() || !(activeSession.customer_email || activeSession.profiles?.email)}
                   style={{
                     background: '#3b82f6', color: '#fff', border: 'none', 
                     padding: '0.4rem 1rem', borderRadius: '4px', cursor: 'pointer', 
@@ -985,10 +1080,10 @@ export default function SupportView() {
                   </span>
                 </div>
 
-                {/* Ämne-rad */}
+                {/* Ämne-rad (SE-083: fallback för tomt ämne) */}
                 <div style={{ display: 'flex', alignItems: 'center', borderBottom: '1px solid rgba(255,255,255,0.1)', padding: '0.6rem 0' }}>
                   <span style={{ color: '#fff', fontSize: '1rem', fontWeight: '500' }}>
-                    {activeSession.email_subject?.startsWith('Re:') ? activeSession.email_subject : `Re: ${activeSession.email_subject || 'Ärende'}`}
+                    {formatEmailReplySubject(activeSession.email_subject)}
                   </span>
                 </div>
 
@@ -1018,7 +1113,7 @@ export default function SupportView() {
                       color: 'var(--text-secondary)', fontSize: '0.95rem', whiteSpace: 'pre-wrap', fontFamily: 'inherit',
                       lineHeight: '1.5'
                     }}>
-                      {messages.filter(m => m.sender_type !== 'admin').map(m => m.message).join('\n\n') || "Kunde inte ladda mejlet..."}
+                      {extractCustomerEmailQuote(messages) || "Kunde inte ladda mejlet..."}
                     </div>
                   </div>
                 </div>
@@ -1087,7 +1182,7 @@ export default function SupportView() {
                   value={inputText}
                   onChange={e => setInputText(e.target.value)}
                   onKeyDown={e => {
-                    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); if (inputText.trim()) handleSend(e as any); }
+                    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); if (inputText.trim()) void handleSend(e as unknown as React.FormEvent); }
                   }}
                   placeholder="Skriv svar... (Enter för att skicka)"
                   style={{

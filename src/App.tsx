@@ -168,7 +168,7 @@ function App() {
     });
 
     return () => {
-      channel.unsubscribe();
+      supabase.removeChannel(channel);
       useStore.setState({ presenceSessions: [] });
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -177,7 +177,7 @@ function App() {
   // Uppdatera presence-sida när vyn ändras
   useEffect(() => {
     // 🔒 MILITÄR SÄKERHET: Endast inloggade användare
-    if (isDemoMode || !user || authStatus !== 'ready') return;
+    if (isDemoMode || !user?.id || authStatus !== 'ready') return;
     const channel = supabase.getChannels().find(c => c.topic === 'realtime:live-presence');
     if (channel && channel.state === 'joined') {
       const VIEW_LABELS: Record<string, string> = {
@@ -194,7 +194,8 @@ function App() {
         page_entered_at: new Date().toISOString(),
       });
     }
-  }, [currentView, isDemoMode, user, isAdmin, authStatus]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentView, isDemoMode, user?.id, isAdmin, authStatus]);
   // ────────────────────────────────────────────────────────────────────────
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);

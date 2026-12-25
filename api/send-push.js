@@ -170,8 +170,16 @@ export default async function handler(req, res) {
           }
           await webpush.sendNotification(pushSubscription, pushPayload);
           sent += 1;
-        } catch {
+        } catch (pushErr) {
           failed += 1;
+          // SE-015: Rensa permanenta dead-letter push-prenumerationer (404 / 410)
+          if (pushErr && (pushErr.statusCode === 410 || pushErr.statusCode === 404)) {
+            try {
+              await supabase.from('admin_push_subscriptions').delete().eq('id', record.id);
+            } catch {
+              // Ignorera cleanup-fel så övriga utskick fortsätter
+            }
+          }
         }
       })
     );
