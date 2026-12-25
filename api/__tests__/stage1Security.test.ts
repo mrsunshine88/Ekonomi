@@ -3,9 +3,11 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 
 // Mock external SDKs so tests are 100% isolated from network/Stripe/Supabase/WebPush
 const mockSupabaseFrom = vi.fn();
+const mockSupabaseRpc = vi.fn();
 const mockSupabaseAuthGetUser = vi.fn();
 const mockCreateClient = vi.fn(() => ({
   from: mockSupabaseFrom,
+  rpc: mockSupabaseRpc,
   auth: {
     getUser: mockSupabaseAuthGetUser,
   },
@@ -17,6 +19,7 @@ vi.mock('@supabase/supabase-js', () => ({
 
 const mockStripePortalCreate = vi.fn();
 const mockStripeCheckoutCreate = vi.fn();
+const mockStripeCustomerCreate = vi.fn();
 vi.mock('stripe', () => {
   return {
     default: vi.fn().mockImplementation(function () {
@@ -26,6 +29,9 @@ vi.mock('stripe', () => {
         },
         checkout: {
           sessions: { create: mockStripeCheckoutCreate },
+        },
+        customers: {
+          create: mockStripeCustomerCreate,
         },
       };
     }),
@@ -129,6 +135,8 @@ describe('Etapp 1 – API & Serverless säkerhet (SE-001, SE-002, SE-003, SE-004
 
     mockStripePortalCreate.mockResolvedValue({ url: 'https://billing.stripe.com/session/test_portal' });
     mockStripeCheckoutCreate.mockResolvedValue({ url: 'https://checkout.stripe.com/pay/test_checkout' });
+    mockStripeCustomerCreate.mockResolvedValue({ id: 'cus_stage1_test_1' });
+    mockSupabaseRpc.mockResolvedValue({ data: { ok: true, stripe_status: 'free', stripe_customer_id: null }, error: null });
     mockSendNotification.mockResolvedValue({ statusCode: 201 });
   });
 
@@ -302,9 +310,9 @@ describe('Etapp 1 – API & Serverless säkerhet (SE-001, SE-002, SE-003, SE-004
 
       expect(res.statusCode).toBe(200);
       expect((res.body as { url?: string }).url).toBe('https://checkout.stripe.com/pay/test_checkout');
-      // Verifiera att server-side auth-epost används istället för spoofad customerEmail
-      expect(mockStripeCheckoutCreate).toHaveBeenCalledWith(
-        expect.objectContaining({ customer_email: 'usera@example.test' })
+      // Verifiera att server-side auth-epost används vid kundskapande istället för spoofad customerEmail
+      expect(mockStripeCustomerCreate).toHaveBeenCalledWith(
+        expect.objectContaining({ email: 'usera@example.test' })
       );
     });
   });

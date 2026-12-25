@@ -62,6 +62,7 @@ vi.mock('../AuthContext', () => ({
 
 vi.mock('../hooks/useFunnelTracker', () => ({
   trackFunnelEvent: vi.fn(),
+  getFunnelSessionId: () => 'stage1-test-funnel-session',
 }));
 
 describe('Etapp 1 – Klient- & Integritetssäkerhet (SE-088, SE-038, SE-073, SE-056, SE-068)', () => {
@@ -647,6 +648,12 @@ describe('Etapp 1 – Klient- & Integritetssäkerhet (SE-088, SE-038, SE-073, SE
         json: async () => ({ error: 'Stoppa redirect i test' }),
       } as Response);
       const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+
+      const { useStore } = await import('../store');
+      useStore.setState((s) => ({
+        ...s,
+        state: { ...s.state, paywallActive: true },
+      }));
 
       const { default: PaywallModal } = await import('../components/PaywallModal');
       render(React.createElement(PaywallModal));

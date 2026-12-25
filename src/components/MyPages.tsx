@@ -4,6 +4,7 @@ import { useStore } from '../store';
 import { supabase } from '../supabase';
 import { exportGDPRDataToExcel } from '../excel';
 import { sanitizeLocalStorageForGdpr } from '../utils/gdprSanitizer';
+import { isValidStripeRedirectUrl } from '../utils/stripeUrl';
 
 export default function MyPages() {
   const { user, householdId, role, refreshHousehold } = useAuth();
@@ -366,8 +367,8 @@ export default function MyPages() {
       if (!res.ok || data.error) {
         throw new Error(data.error || 'Kunde inte öppna prenumerationsportalen.');
       }
-      if (!data.url) {
-        throw new Error('Saknar giltig portallänk från servern.');
+      if (!isValidStripeRedirectUrl(data.url)) {
+        throw new Error('Ogiltig portallänk från servern.');
       }
       window.location.href = data.url;
     } catch (e: unknown) {

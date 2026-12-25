@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import { authenticateRequest, verifySystemAdmin } from './_auth.js';
+import { evaluateStripeConfig, REQUIRED_STRIPE_SECRET_KEYS } from './_stripeHelpers.js';
 
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
@@ -29,16 +30,18 @@ export default async function handler(req, res) {
   }
 
   try {
-    const { data, error } = await supabase.from('admin_secrets').select('key');
+    // Kontrollera samtliga 3 obligatoriska Stripe-nycklar utan att någonsin returnera värden (SE-095)
+    const { data, error } = await supabase
+      .from('admin_secrets')
+      .select('key, value')
+      .in('key', REQUIRED_STRIPE_SECRET_KEYS);
 
     if (error) {
       return res.status(500).json({ active: false, reason: 'Database query failed' });
     }
 
-    if (data && data.length > 0) {
-      return res.status(200).json({ active: true });
-    }
-    return res.status(200).json({ active: false, reason: 'No keys found' });
+    const status = evaluateStripeConfig(data);
+    return res.status(200).json(status);
   } catch {
     return res.status(500).json({ active: false, reason: 'Internal error' });
   }

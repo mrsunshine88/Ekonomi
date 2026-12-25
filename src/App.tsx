@@ -362,8 +362,12 @@ function App() {
   }
 
 
-  // 3. HARD GATE: Paywall
-  const isPaywallBlocked = paywallActive && stripeStatus !== 'vip' && stripeStatus !== 'active';
+  // 3. HARD GATE: Paywall (lås aldrig ute när stripeStatus saknas/ej laddats p.g.a. DB-fel, SE-086)
+  const isPaywallBlocked =
+    paywallActive === true &&
+    Boolean(stripeStatus) &&
+    stripeStatus !== 'vip' &&
+    stripeStatus !== 'active';
   if (isPaywallBlocked && !isDemoMode) {
     return (
       <div className="container" style={{ minHeight: '100vh' }}>

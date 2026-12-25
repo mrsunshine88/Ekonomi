@@ -6,9 +6,8 @@
   },
   "checkers": [],
   "mutate": [
-    "api/_auth.js",
-    "supabase/functions/_shared/auth.ts",
-    "src/utils/gdprSanitizer.ts"
+    "api/_stripeHelpers.js",
+    "src/utils/stripeUrl.ts"
   ],
   "coverageAnalysis": "perTest",
   "timeoutMS": 3000,

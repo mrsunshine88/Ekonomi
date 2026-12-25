@@ -6,7 +6,8 @@ import { normalizeLearningString } from '../utils/normalization';
 import { parseBankData } from '../utils/bankParser';
 import type { BankParseResult, ParsedBankRow } from '../utils/bankParser';
 import * as xlsx from 'xlsx';
-import { trackFunnelEvent } from '../hooks/useFunnelTracker';
+import { getFunnelSessionId, trackFunnelEvent } from '../hooks/useFunnelTracker';
+import { isValidStripeRedirectUrl } from '../utils/stripeUrl';
 
 // Categories for Manual Entry
 const MANUAL_CATEGORIES = [
@@ -138,16 +139,23 @@ export default function SetupWizard() {
         if (!session?.access_token) {
           throw new Error('Din session har gått ut. Ladda om sidan och logga in igen.');
         }
+        const funnelSessionId = getFunnelSessionId();
+        trackFunnelEvent('premium_start', { source: 'setup_wizard_skip' });
         const res = await fetch('/api/create-checkout', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${session.access_token}`,
           },
-          body: JSON.stringify({ householdId: data.household_id, customerEmail: session.user?.email })
+          body: JSON.stringify({
+            householdId: data.household_id,
+            customerEmail: session.user?.email,
+            funnelSessionId,
+          })
         });
         const checkoutData = await res.json();
         if (!res.ok || checkoutData.error) throw new Error(checkoutData.error || 'Kunde inte starta betalning.');
+        if (!isValidStripeRedirectUrl(checkoutData.url)) throw new Error('Ogiltig betalningslänk från servern.');
         window.location.href = checkoutData.url;
       } else {
         await refreshHousehold();
@@ -217,16 +225,23 @@ export default function SetupWizard() {
         if (!session?.access_token) {
           throw new Error('Din session har gått ut. Ladda om sidan och logga in igen.');
         }
+        const funnelSessionId = getFunnelSessionId();
+        trackFunnelEvent('premium_start', { source: 'setup_wizard_commit' });
         const res = await fetch('/api/create-checkout', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${session.access_token}`,
           },
-          body: JSON.stringify({ householdId: data.household_id, customerEmail: session.user?.email })
+          body: JSON.stringify({
+            householdId: data.household_id,
+            customerEmail: session.user?.email,
+            funnelSessionId,
+          })
         });
         const checkoutData = await res.json();
         if (!res.ok || checkoutData.error) throw new Error(checkoutData.error || 'Kunde inte starta betalning.');
+        if (!isValidStripeRedirectUrl(checkoutData.url)) throw new Error('Ogiltig betalningslänk från servern.');
         window.location.href = checkoutData.url;
       } else {
         await refreshHousehold();

@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { useStore } from '../store';
 import { supabase } from '../supabase';
+import { getFunnelSessionId, trackFunnelEvent } from '../hooks/useFunnelTracker';
+import { isValidStripeRedirectUrl } from '../utils/stripeUrl';
 import SubscriptionFeaturesModal from './SubscriptionFeaturesModal';
 interface PaywallModalProps {
   onClose?: () => void;
@@ -8,6 +10,7 @@ interface PaywallModalProps {
 
 export default function PaywallModal({ onClose }: PaywallModalProps) {
   const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showFeatures, setShowFeatures] = useState(false);
   const householdId = useStore(s => s.householdId);
   const bills = useStore(s => s.state.bills) || [];
@@ -15,12 +18,17 @@ export default function PaywallModal({ onClose }: PaywallModalProps) {
   const paywallActive = useStore(s => s.state.paywallActive);
 
   const handleCheckout = async () => {
+    if (!paywallActive) return;
     setLoading(true);
+    setErrorMsg(null);
     try {
       const { data: { session } } = await supabase.auth.getSession();
       if (!session?.access_token) {
         throw new Error('Din session har gått ut. Ladda om sidan och logga in igen.');
       }
+
+      const funnelSessionId = getFunnelSessionId();
+      trackFunnelEvent('premium_start', { source: 'paywall_modal' });
 
       const res = await fetch('/api/create-checkout', {
         method: 'POST',
@@ -31,6 +39,7 @@ export default function PaywallModal({ onClose }: PaywallModalProps) {
         body: JSON.stringify({
           householdId,
           customerEmail: session.user?.email,
+          funnelSessionId,
         }),
       });
 
@@ -38,14 +47,15 @@ export default function PaywallModal({ onClose }: PaywallModalProps) {
       if (!res.ok || data.error) {
         throw new Error(data.error || 'Kunde inte starta betalning.');
       }
-      if (!data.url) {
-        throw new Error('Saknar giltig betalningslänk från servern.');
+      if (!isValidStripeRedirectUrl(data.url)) {
+        throw new Error('Ogiltig betalningslänk från servern.');
       }
 
       // Redirect to Stripe
       window.location.href = data.url;
     } catch (e: unknown) {
-      alert('Kunde inte starta betalning: ' + (e instanceof Error ? e.message : String(e)));
+      const message = e instanceof Error ? e.message : String(e);
+      setErrorMsg('Kunde inte starta betalning: ' + message);
       console.error(e);
       setLoading(false);
     }
@@ -94,25 +104,44 @@ export default function PaywallModal({ onClose }: PaywallModalProps) {
           )}
         </p>
 
-        <button 
-          onClick={handleCheckout}
-          disabled={loading}
-          style={{ 
-            background: 'var(--success-color)', 
-            color: 'white', 
-            padding: '1rem 2rem', 
-            border: 'none', 
-            borderRadius: '8px', 
-            cursor: 'pointer', 
-            fontWeight: 'bold', 
-            fontSize: '1.2rem', 
-            width: '100%',
-            marginBottom: '1rem',
-            boxShadow: '0 4px 15px rgba(16, 185, 129, 0.4)' 
-          }}
-        >
-          {loading ? 'Laddar Stripe...' : 'Köp abonnemang'}
-        </button>
+        {errorMsg && (
+          <div
+            role="alert"
+            style={{
+              background: 'rgba(239, 68, 68, 0.12)',
+              color: '#fca5a5',
+              border: '1px solid rgba(239, 68, 68, 0.35)',
+              borderRadius: '8px',
+              padding: '0.85rem 1rem',
+              marginBottom: '1rem',
+              fontSize: '0.92rem',
+            }}
+          >
+            {errorMsg}
+          </div>
+        )}
+
+        {paywallActive && (
+          <button 
+            onClick={handleCheckout}
+            disabled={loading}
+            style={{ 
+              background: 'var(--success-color)', 
+              color: 'white', 
+              padding: '1rem 2rem', 
+              border: 'none', 
+              borderRadius: '8px', 
+              cursor: 'pointer', 
+              fontWeight: 'bold', 
+              fontSize: '1.2rem', 
+              width: '100%',
+              marginBottom: '1rem',
+              boxShadow: '0 4px 15px rgba(16, 185, 129, 0.4)' 
+            }}
+          >
+            {loading ? 'Laddar Stripe...' : 'Köp abonnemang'}
+          </button>
+        )}
 
         {onClose && (
           <button 

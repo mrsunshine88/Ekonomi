@@ -204,8 +204,8 @@ export const useStore = create<StoreState>((set, get) => ({
         { data: privateMonthAnomalies },
         { data: settings },
         { data: profiles },
-        { data: householdData },
-        { data: globalSettings },
+        { data: householdData, error: householdError },
+        { data: globalSettings, error: globalSettingsError },
         { data: incomesData }
       ] = await Promise.all([
         supabase.from('accounts').select('*').eq('household_id', householdId),
@@ -225,9 +225,18 @@ export const useStore = create<StoreState>((set, get) => ({
       ]);
 
       // 3. Reconstruct AppState
+      // SE-086: Skriv aldrig över stripeStatus till 'free' om households-frågan misslyckas (skyddar VIP/betalande)
+      const prevState = get().state;
+      const resolvedStripeStatus = householdError
+        ? prevState.stripeStatus
+        : (householdData?.stripe_status || 'free');
+      const resolvedPaywallActive = globalSettingsError
+        ? prevState.paywallActive
+        : (globalSettings?.value === 'true');
+
       const newState: AppState = {
-        stripeStatus: householdData?.stripe_status || 'free',
-        paywallActive: globalSettings?.value === 'true',
+        stripeStatus: resolvedStripeStatus,
+        paywallActive: resolvedPaywallActive,
         accounts: accounts ? accounts.map(a => ({ id: a.id, name: a.name, type: a.type, transferMethod: a.transfer_method })) : DEFAULT_ACCOUNTS,
         bills: bills ? bills.map(b => ({
           id: b.id, name: b.name, accountId: b.account_id, splitType: b.split_type, customSplit: b.custom_split,

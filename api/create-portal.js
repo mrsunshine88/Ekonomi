@@ -1,6 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import Stripe from 'stripe';
 import { authenticateRequest, verifyHouseholdMembership } from './_auth.js';
+import { resolveAppOrigin } from './_stripeHelpers.js';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -57,19 +58,19 @@ export default async function handler(req, res) {
       .eq('key', 'STRIPE_SECRET_KEY')
       .single();
 
-    if (secretError || !secrets || !secrets.value) {
+    const stripeSecret = typeof secrets?.value === 'string' ? secrets.value.trim() : '';
+    if (secretError || !stripeSecret) {
       return res.status(500).json({ error: 'Stripe is not configured in Admin Dashboard.' });
     }
 
-    const stripe = new Stripe(secrets.value, { apiVersion: '2023-10-16' });
+    const stripe = new Stripe(stripeSecret, { apiVersion: '2023-10-16' });
 
-    const host = req.headers.host || 'localhost:5173';
-    const protocol = host.includes('localhost') ? 'http' : 'https';
-    const origin = `${protocol}://${host}`;
+    // Använd server-side konfigurerad APP_URL (aldrig obetrodd req.headers.host, SE-010)
+    const origin = resolveAppOrigin(process.env);
 
     const session = await stripe.billingPortal.sessions.create({
       customer: hh.stripe_customer_id,
-      return_url: `${origin}`,
+      return_url: origin,
     });
 
     return res.status(200).json({ url: session.url });

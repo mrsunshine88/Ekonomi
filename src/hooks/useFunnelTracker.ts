@@ -1,7 +1,7 @@
 import { supabase } from '../supabase';
 
 // Hämta eller skapa ett anonymt session-ID per flik
-function getSessionId(): string {
+export function getFunnelSessionId(): string {
   const KEY = 'funnel_session_id';
   let id = sessionStorage.getItem(KEY);
   if (!id) {
@@ -35,7 +35,7 @@ export function trackFunnelEvent(
   event: FunnelEvent,
   metadata: Record<string, unknown> = {}
 ): void {
-  const session_id = getSessionId();
+  const session_id = getFunnelSessionId();
 
   // Hämta user_id om inloggad (asynkront, utan att blockera)
   supabase.auth.getSession().then(({ data }) => {
