@@ -115,12 +115,30 @@ describe('Property-Based Financial Invariants (fast-check, 500+ households)', ()
           }
         }
 
-        // 2 & 3. Swish invariants: positive amounts, no self-swish, zero-sum, no person both sender and receiver
+        // 2 & 3. Swish invariants: positive amounts, no self-swish, minimized graph (disjoint senders/receivers),
+        // AND independent per-person balance settlement verification (not a tautology!)
+        const expectedBalanceOre: Record<string, number> = {};
+        const swishNetOre: Record<string, number> = {};
+        for (const pid of personIds) {
+          expectedBalanceOre[pid] = 0;
+          swishNetOre[pid] = 0;
+        }
+        const accountsById = new Map(state.accounts.map(a => [a.id, a]));
+        for (const bill of state.bills) {
+          const acc = accountsById.get(bill.accountId);
+          if (!acc || acc.type !== 'person') continue;
+          const amountOre = toOre(state.months['2026-04'].billAmounts[bill.id]);
+          const sharesOre = allocateBillSharesOre(amountOre, bill, sortedPersons, personIncomes, totalHouseholdIncome);
+          expectedBalanceOre[acc.id] += amountOre;
+          for (const pid of personIds) {
+            expectedBalanceOre[pid] -= sharesOre[pid];
+          }
+        }
+        const totalExpectedBalance = Object.values(expectedBalanceOre).reduce((a, b) => a + b, 0);
+        expect(totalExpectedBalance).toBe(0);
+
         const senders = new Set<string>();
         const receivers = new Set<string>();
-        let totalOutOre = 0;
-        let totalInOre = 0;
-
         for (const sw of res.swishes) {
           expect(isCleanNumber(sw.amount)).toBe(true);
           expect(sw.amount).toBeGreaterThan(0);
@@ -128,12 +146,14 @@ describe('Property-Based Financial Invariants (fast-check, 500+ households)', ()
           senders.add(sw.fromId);
           receivers.add(sw.toId);
           const ore = toOre(sw.amount);
-          totalOutOre += ore;
-          totalInOre += ore;
+          swishNetOre[sw.toId] += ore;
+          swishNetOre[sw.fromId] -= ore;
         }
-        expect(totalOutOre).toBe(totalInOre);
         for (const s of senders) {
           expect(receivers.has(s)).toBe(false);
+        }
+        for (const pid of personIds) {
+          expect(swishNetOre[pid]).toBe(expectedBalanceOre[pid]);
         }
 
         // 6. All transfers are clean non-negative finite numbers (no NaN, Infinity, -0)

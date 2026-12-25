@@ -6,6 +6,7 @@ import {
   getBillPaidHistory,
   isBillActiveInMonth,
   isBillMissingInMonth,
+  normalizeLoanBreakdown,
   resolveBillAmount
 } from '../engine/rules';
 
@@ -116,6 +117,9 @@ export default function PrivateView({ currentMonth }: Props) {
           <div className="bill-list">
             {myBills.map(bill => {
               const amount = resolveBillAmount(bill, currentMonth, monthData);
+              const normalizedAmort = bill.isLoan
+                ? normalizeLoanBreakdown(amount, monthData.billAmortization?.[bill.id], bill.fixedFee).amortization
+                : amount;
               
               // Anomaly detection (SE-032)
               const isConfirmed = monthData.confirmedAnomalies?.[bill.id];
@@ -170,7 +174,7 @@ export default function PrivateView({ currentMonth }: Props) {
                           <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
                             <span>Amortering:</span>
                             <span style={{ background: 'rgba(0,0,0,0.2)', padding: '0.2rem 0.5rem', borderRadius: '4px' }}>
-                              {monthData.billAmortization?.[bill.id] !== undefined ? monthData.billAmortization[bill.id] : (amount === 0 ? '-' : amount)} kr
+                              {amount === 0 ? '-' : normalizedAmort} kr
                             </span>
                           </div>
                         )}
@@ -203,7 +207,7 @@ export default function PrivateView({ currentMonth }: Props) {
                             <div className="bill-amount-wrapper" style={{ width: '100px' }}>
                               <input 
                                 type="number" 
-                                value={monthData.billAmortization?.[bill.id] !== undefined ? (monthData.billAmortization[bill.id] === 0 ? '' : monthData.billAmortization[bill.id]) : (amount === 0 ? '' : amount)}
+                                value={normalizedAmort === 0 ? '' : normalizedAmort}
                                 onChange={(e) => {
                                   const amortVal = e.target.value;
                                   updatePrivateBillAmount(currentMonth, bill.id, amount, amortVal === '' ? 0 : parseFloat(amortVal));

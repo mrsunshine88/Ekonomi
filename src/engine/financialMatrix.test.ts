@@ -255,8 +255,7 @@ describe('Financial Test Matrix (EM-01 – EM-26) & Stage 3 Findings', () => {
       ],
       months: {
         '2026-03': { monthId: '2026-03', billAmounts: {}, handledPayments: {} },
-        '2026-04': { monthId: '2026-04', billAmounts: { b_all: 0 }, handledPayments: {} },
-        '2026-04-explicit': { monthId: '2026-04', billAmounts: { b_custom: 500, b_all: 0 }, handledPayments: {} }
+        '2026-04': { monthId: '2026-04', billAmounts: { b_all: 0 }, handledPayments: {} }
       }
     });
 

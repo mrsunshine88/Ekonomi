@@ -98,9 +98,10 @@ export default function Statistics() {
     setLoadingOlder(false);
   };
   
+  const validAccountIds = new Set((state.accounts || []).map(a => a.id));
   const allCandidateBills = isPrivate
     ? (state.privateBills || []).filter(b => b.userId === user?.id)
-    : (state.bills || []);
+    : (state.bills || []).filter(b => validAccountIds.has(b.accountId));
 
   // Inkludera räkningar som antingen inte är arkiverade eller har historiskt betalt belopp i någon låst månad (SE-027)
   const relevantBills = allCandidateBills.filter(
@@ -370,7 +371,7 @@ export default function Statistics() {
                <p style={{ color: 'var(--text-secondary)', marginBottom: '1.5rem', fontSize: '0.9rem' }}>De räkningar som ändrats allra mest sedan de senast hanterades.</p>
                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem' }}>
                  {moversData.map(m => (
-                    <div key={m.name} style={{ background: m.Skillnad > 0 ? 'rgba(244, 63, 94, 0.1)' : 'rgba(16, 185, 129, 0.1)', border: m.Skillnad > 0 ? '1px solid rgba(244, 63, 94, 0.2)' : '1px solid rgba(16, 185, 129, 0.2)', padding: '1rem', borderRadius: '12px', textAlign: 'center' }}>
+                    <div key={m.id} style={{ background: m.Skillnad > 0 ? 'rgba(244, 63, 94, 0.1)' : 'rgba(16, 185, 129, 0.1)', border: m.Skillnad > 0 ? '1px solid rgba(244, 63, 94, 0.2)' : '1px solid rgba(16, 185, 129, 0.2)', padding: '1rem', borderRadius: '12px', textAlign: 'center' }}>
                        <div style={{ color: 'var(--text-primary)', fontWeight: 600, marginBottom: '0.5rem' }}>{m.name}</div>
                        <div style={{ color: m.Skillnad > 0 ? '#f43f5e' : '#10b981', fontSize: '1.5rem', fontWeight: 'bold' }}>
                           {m.Skillnad > 0 ? '▲ +' : '▼ '}{m.Skillnad.toLocaleString('sv-SE')} kr
@@ -418,7 +419,7 @@ export default function Statistics() {
               {volatileBills.length > 0 ? (
                 <div style={{ display: 'grid', gap: '1rem' }}>
                   {volatileBills.map((b, idx) => (
-                    <div key={b.name} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border-color)', borderRadius: '12px', padding: '1rem' }}>
+                    <div key={b.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border-color)', borderRadius: '12px', padding: '1rem' }}>
                       <div>
                         <div style={{ fontWeight: 'bold', color: COLORS[idx % COLORS.length] }}>{b.name}</div>
                         <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginTop: '0.2rem' }}>Mellan {Math.round(b.min).toLocaleString('sv-SE')} och {Math.round(b.max).toLocaleString('sv-SE')} kr</div>
@@ -639,7 +640,7 @@ function InkomstUtgiftView({ state, user: realUser, sortedMonths }: { state: App
       <div style={{ background: 'rgba(0,0,0,0.3)', border: '1px solid var(--border-color)', borderRadius: '12px', padding: '1.5rem', marginBottom: '2rem' }}>
         <h3 style={{ margin: '0 0 1rem 0', color: 'var(--text-primary)' }}>💡 Hur fungerar uträkningen?</h3>
         <p style={{ color: 'var(--text-secondary)', lineHeight: '1.6', margin: 0 }}>
-          Den här kalkylen räknar fram exakt hur mycket pengar du har kvar att leva på varje månad. Den tittar på din <strong style={{color: 'var(--text-primary)'}}>månadslön</strong> plus de pengar du <strong style={{color: 'var(--text-primary)'}}>får överfört från andra i hushållet</strong>, vilket utgör din totala inkomst. Från detta dras dina <strong style={{color: 'var(--text-primary)'}}>privata räkningar</strong>, de <strong style={{color: 'var(--text-primary)'}}>gemensamma räkningarna som dras från ditt konto</strong>, överföringar till huskontot, samt <strong style={{color: 'var(--text-primary)'}}>överföringar du gör till andra</strong>. Resten är dina fickpengar!
+          Den här kalkylen räknar fram exakt hur mycket pengar du har kvar att leva på varje månad. Den utgår från din <strong style={{color: 'var(--text-primary)'}}>totala månadsinkomst</strong> och drar av din faktiska andel av <strong style={{color: 'var(--text-primary)'}}>alla gemensamma utgifter</strong> (inklusive autogiro och nettoutjämning via överföringar/Swish) samt dina <strong style={{color: 'var(--text-primary)'}}>privata räkningar</strong>. Resten är dina fickpengar!
         </p>
       </div>
 

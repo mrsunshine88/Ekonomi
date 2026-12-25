@@ -78,8 +78,17 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
 
   let r1Count = 1; // header is row 1
   
+  const validAccountIds = new Set(state.accounts.map(a => a.id));
+
+  // Filtrera bort arkiverade räkningar som är 0 kr i samtliga exporterade månader samt okända konton (SE-020, SE-027)
+  const exportableBills = state.bills.filter(
+    b =>
+      validAccountIds.has(b.accountId) &&
+      (!b.isArchived || sortedMonths.some(mId => resolveBillAmount(b, mId, state.months[mId]) > 0))
+  );
+
   // Sort bills by account name so bills from the same account are grouped together
-  const sortedBills = [...state.bills].sort((a, b) => {
+  const sortedBills = [...exportableBills].sort((a, b) => {
     const accountA = state.accounts.find(acc => acc.id === a.accountId)?.name || 'Övrigt konto';
     const accountB = state.accounts.find(acc => acc.id === b.accountId)?.name || 'Övrigt konto';
     return accountA.localeCompare(accountB, 'sv');
@@ -109,7 +118,7 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
   sortedMonths.forEach(monthId => {
     const monthData = state.months[monthId];
     let total = 0;
-    state.bills.forEach(bill => {
+    exportableBills.forEach(bill => {
       total += resolveBillAmount(bill, monthId, monthData);
     });
     totalRowData1.push(total);
@@ -160,7 +169,7 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
         if (amt > 0) {
           const personName = state.accounts.find(a => a.id === personId)?.name || personId;
           const sharedName = state.accounts.find(a => a.id === sharedId)?.name || sharedId;
-          const row = ws2.addRow([monthId, personName, sharedName, Math.round(amt)]);
+          const row = ws2.addRow([monthId, personName, sharedName, amt]);
           r2Count++;
           if (r2Count % 2 === 0) row.eachCell(c => c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } });
         }
@@ -171,7 +180,7 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
     result.swishes.forEach(swish => {
       const fromName = state.accounts.find(a => a.id === swish.fromId)?.name || swish.fromId;
       const toName = state.accounts.find(a => a.id === swish.toId)?.name || swish.toId;
-      const row = ws2.addRow([monthId, fromName, toName, Math.round(swish.amount)]);
+      const row = ws2.addRow([monthId, fromName, toName, swish.amount]);
       r2Count++;
       if (r2Count % 2 === 0) row.eachCell(c => c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } });
     });
@@ -197,7 +206,11 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
   if (userId) {
     const privateMonths = Object.keys(state.privateMonths || {}).sort();
     if (privateMonths.length > 0) {
-      const myPrivateBills = (state.privateBills || []).filter(b => b.userId === userId);
+      const myPrivateBills = (state.privateBills || []).filter(
+        b =>
+          b.userId === userId &&
+          (!b.isArchived || privateMonths.some(mId => resolveBillAmount(b, mId, state.privateMonths![mId]) > 0))
+      );
       if (myPrivateBills.length > 0) {
         const ws3 = wb.addWorksheet('Mina Privata Räkningar', {
           views: [{ state: 'frozen', ySplit: 1 }]
@@ -269,20 +282,24 @@ export const exportToExcel = async (state: AppState, userId?: string) => {
     // -- BLAD 4: MIN LÖN / KVAR ATT LEVA PÅ --
     const myProfile = state.householdProfiles?.find((p) => p.id === userId);
     const selectedAccountId = myProfile?.person_account_id;
-    const selectedAccount = state.accounts.find((a) => a.id === selectedAccountId);
+    const selectedAccount = state.accounts.find((a) => a.id === selectedAccountId && a.type === 'person');
 
     if (selectedAccount) {
+      const incomeMonths = Array.from(
+        new Set([...Object.keys(state.months || {}), ...Object.keys(state.privateMonths || {})])
+      ).sort();
+
       const ws4 = wb.addWorksheet('Min Lön & Kvar', {
         views: [{ state: 'frozen', ySplit: 1 }]
       });
 
-      const header4 = ["Månad", "Lön / Swish In", "Totala Utgifter", "Kvar att leva på"];
+      const header4 = ["Månad", "Inkomst", "Totala Utgifter", "Kvar att leva på"];
       const headerRow4 = ws4.addRow(header4);
       styleHeaderRow(headerRow4);
 
       let r4Count = 1;
 
-      sortedMonths.forEach(monthId => {
+      incomeMonths.forEach(monthId => {
         const summary = calculatePersonMonthlySummary(state, monthId, userId);
         const totalIncome = summary?.totalIncome || 0;
         const totalExpense = summary?.totalExpense || 0;

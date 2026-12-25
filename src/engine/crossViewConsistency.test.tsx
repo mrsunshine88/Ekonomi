@@ -301,4 +301,144 @@ describe('Cross-View & Excel Independent Consistency (EM-26, SE-020, SE-027, SE-
     render(<MonthView currentMonth="2026-04" />);
     expect(screen.queryByText(/🚨/)).not.toBeInTheDocument();
   });
+
+  it('Excel Sheet 1/2/3/4 edge cases: includes private-only months in Sheet 4, preserves exact öre in Sheet 2, excludes all-zero archived bills, and skips Sheet 4 when linked account is non-person', async () => {
+    const state = createBaseFixture({
+      accounts: [
+        { id: 'acc_shared', name: 'Huskonto', type: 'shared', transferMethod: 'transfer' },
+        { id: 'acc_a', name: 'A', type: 'person', transferMethod: 'swish' },
+        { id: 'acc_b', name: 'B', type: 'person', transferMethod: 'swish' },
+        { id: 'acc_c', name: 'C', type: 'person', transferMethod: 'swish' }
+      ],
+      householdProfiles: [
+        { id: 'user_a', email: 'a@example.test', person_account_id: 'acc_a' },
+        { id: 'user_bad', email: 'bad@example.test', person_account_id: 'acc_shared' }
+      ],
+      incomes: [
+        { id: 'inc_a', userId: 'user_a', name: 'Lön A', amount: 20000, type: 'fixed', includeInProportionalSplit: true }
+      ],
+      bills: [
+        { id: 'b_100', name: 'Kaffe', accountId: 'acc_shared', splitType: 'equal', interval: 'all', defaultAmount: 100, warnIfZero: false },
+        { id: 'b_dead_arch', name: 'Död Arkiverad', accountId: 'acc_shared', splitType: 'equal', interval: 'all', defaultAmount: 400, warnIfZero: false, isArchived: true }
+      ],
+      months: {
+        '2026-04': { monthId: '2026-04', billAmounts: { b_100: 100 }, handledPayments: { top_total_lock: true } }
+      },
+      privateBills: [
+        { id: 'pb_live', name: 'Gym', userId: 'user_a', defaultAmount: 499, interval: 'all' },
+        { id: 'pb_dead_arch', name: 'Död Privat', userId: 'user_a', defaultAmount: 199, interval: 'all', isArchived: true }
+      ],
+      privateMonths: {
+        '2026-04': { monthId: '2026-04', billAmounts: { pb_live: 499 }, isLocked: true },
+        '2026-05': { monthId: '2026-05', billAmounts: { pb_live: 499 }, isLocked: true }
+      }
+    });
+
+    const wb = await loadExportedWorkbook(state, 'user_a');
+
+    // Sheet 1 excludes dead all-zero archived bill
+    const ws1 = wb.getWorksheet('Gemensamma Räkningar')!;
+    const ws1Names: unknown[] = [];
+    ws1.eachRow((r, idx) => { if (idx > 1) ws1Names.push(r.getCell(1).value); });
+    expect(ws1Names).toContain('Kaffe');
+    expect(ws1Names).not.toContain('Död Arkiverad');
+
+    // Sheet 2 preserves exact öre so 33.33 + 33.33 + 33.34 === 100.00 (no Math.round loss!)
+    const ws2 = wb.getWorksheet('Överföringar & Swish')!;
+    const amounts2: number[] = [];
+    ws2.eachRow((r, idx) => { if (idx > 1) amounts2.push(Number(r.getCell(4).value)); });
+    expect(amounts2).toEqual([33.33, 33.33, 33.34]);
+    expect(Math.round(amounts2.reduce((a, b) => a + b, 0) * 100)).toBe(10000);
+
+    // Sheet 3 excludes dead all-zero archived private bill
+    const ws3 = wb.getWorksheet('Mina Privata Räkningar')!;
+    const ws3Names: unknown[] = [];
+    ws3.eachRow((r, idx) => { if (idx > 1) ws3Names.push(r.getCell(1).value); });
+    expect(ws3Names).toContain('Gym');
+    expect(ws3Names).not.toContain('Död Privat');
+
+    // Sheet 4 includes private-only month '2026-05' (not in state.months!)
+    const ws4 = wb.getWorksheet('Min Lön & Kvar')!;
+    const sheet4Months: Array<[unknown, unknown, unknown, unknown]> = [];
+    ws4.eachRow((r, idx) => {
+      if (idx > 1) sheet4Months.push([r.getCell(1).value, r.getCell(2).value, r.getCell(3).value, r.getCell(4).value]);
+    });
+    expect(sheet4Months.map(r => r[0])).toEqual(['2026-04', '2026-05']);
+    // 2026-05: 20000 income, 33.33 shared (defaultAmount 100/3) + 499 private = 532.33 expense, 19467.67 leftover
+    expect(sheet4Months[1]).toEqual(['2026-05', 20000, 532.33, 19467.67]);
+
+    // Non-person linked account does NOT generate a fake all-zero Sheet 4
+    const wbBad = await loadExportedWorkbook(state, 'user_bad');
+    expect(wbBad.getWorksheet('Min Lön & Kvar')).toBeUndefined();
+  });
+
+  it('SE-026: MonthView and PrivateView clamp legacy unnormalized billAmortization (> amount or stale when amount=0)', () => {
+    const state = createBaseFixture({
+      bills: [
+        { id: 'b_loan1', name: 'Lån Över', accountId: 'acc_shared', splitType: 'equal', interval: 'all', defaultAmount: 1000, warnIfZero: false, isLoan: true, totalDebt: 50000, fixedFee: 45 },
+        { id: 'b_loan0', name: 'Lån Noll', accountId: 'acc_shared', splitType: 'equal', interval: 'all', defaultAmount: 0, warnIfZero: false, isLoan: true, totalDebt: 50000, fixedFee: 45 }
+      ],
+      months: {
+        '2026-04': {
+          monthId: '2026-04',
+          billAmounts: { b_loan1: 1000, b_loan0: 0 },
+          billAmortization: { b_loan1: 1500, b_loan0: 500 },
+          handledPayments: {}
+        },
+        '2026-03': {
+          monthId: '2026-03',
+          billAmounts: { b_loan1: 1000, b_loan0: 0 },
+          billAmortization: { b_loan1: 1500, b_loan0: 500 },
+          handledPayments: { top_total_lock: true }
+        }
+      },
+      privateBills: [
+        { id: 'pb_loan1', name: 'Privatlån Över', userId: 'user_anna', defaultAmount: 1000, interval: 'all', isLoan: true, totalDebt: 20000, fixedFee: 30 },
+        { id: 'pb_loan0', name: 'Privatlån Noll', userId: 'user_anna', defaultAmount: 0, interval: 'all', isLoan: true, totalDebt: 20000, fixedFee: 30 }
+      ],
+      privateMonths: {
+        '2026-04': {
+          monthId: '2026-04',
+          billAmounts: { pb_loan1: 1000, pb_loan0: 0 },
+          billAmortization: { pb_loan1: 1500, pb_loan0: 500 },
+          isLocked: false
+        },
+        '2026-03': {
+          monthId: '2026-03',
+          billAmounts: { pb_loan1: 1000, pb_loan0: 0 },
+          billAmortization: { pb_loan1: 1500, pb_loan0: 500 },
+          isLocked: true
+        }
+      }
+    });
+    useStore.setState({ isDemoMode: false, householdId: 'hh_test', userId: 'user_anna', state });
+
+    // Unlocked MonthView inputs clamp 1500 -> 1000 and 500 (at amount=0) -> ''
+    const mvOpen = render(<MonthView currentMonth="2026-04" />);
+    const amortInputs = screen.getAllByTitle('Varav amortering') as HTMLInputElement[];
+    expect(amortInputs.map(i => i.value)).toEqual(['', '1000']); // sorted by name: "Lån Noll", "Lån Över"
+    mvOpen.unmount();
+
+    // Locked MonthView display clamps 1500 -> "1000 kr" and 500 (at amount=0) -> "- kr"
+    const mvLocked = render(<MonthView currentMonth="2026-03" />);
+    expect(screen.getByText('1000 kr')).toBeInTheDocument();
+    expect(screen.getByText('- kr')).toBeInTheDocument();
+    expect(screen.queryByText('1500 kr')).not.toBeInTheDocument();
+    expect(screen.queryByText('500 kr')).not.toBeInTheDocument();
+    mvLocked.unmount();
+
+    // Unlocked PrivateView inputs clamp 1500 -> 1000 and 500 (at amount=0) -> ''
+    const pvOpen = render(<PrivateView currentMonth="2026-04" />);
+    const pAmortInputs = screen.getAllByTitle('Varav amortering') as HTMLInputElement[];
+    expect(pAmortInputs.map(i => i.value)).toEqual(['', '1000']); // "Privatlån Noll", "Privatlån Över"
+    pvOpen.unmount();
+
+    // Locked PrivateView display clamps 1500 -> "1000 kr" and 500 (at amount=0) -> "- kr"
+    const pvLocked = render(<PrivateView currentMonth="2026-03" />);
+    expect(screen.getByText('1000 kr')).toBeInTheDocument();
+    expect(screen.getByText('- kr')).toBeInTheDocument();
+    expect(screen.queryByText('1500 kr')).not.toBeInTheDocument();
+    expect(screen.queryByText('500 kr')).not.toBeInTheDocument();
+    pvLocked.unmount();
+  });
 });
