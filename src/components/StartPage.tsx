@@ -9,18 +9,25 @@ interface StartPageProps {
 
 export default function StartPage({ navigateTo }: StartPageProps) {
   const openAuthModal = useStore(s => s.openAuthModal);
+  const isDemoMode = useStore(s => s.isDemoMode);
   const { user } = useAuth();
   const storePaywallActive = useStore(s => s.state.paywallActive);
   const [localPaywallActive, setLocalPaywallActive] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
     const fetchPaywall = async () => {
-      const { data } = await supabase.from('global_settings').select('value').eq('key', 'paywall_active').maybeSingle();
-      if (data && data.value === 'true') {
-        setLocalPaywallActive(true);
+      try {
+        const { data } = await supabase.from('global_settings').select('value').eq('key', 'paywall_active').maybeSingle();
+        if (!cancelled) {
+          setLocalPaywallActive(data?.value === 'true');
+        }
+      } catch {
+        // Ignorera nätverksfel på startsidan
       }
     };
-    fetchPaywall();
+    void fetchPaywall();
+    return () => { cancelled = true; };
   }, []);
 
   const paywallActive = storePaywallActive || localPaywallActive;
@@ -111,15 +118,17 @@ export default function StartPage({ navigateTo }: StartPageProps) {
           </p>
         </div>
 
-        {/* Mina sidor */}
-        <div onClick={() => navigateTo('mypages')} style={boxStyle} onMouseEnter={handleMouseEnter} onMouseLeave={handleMouseLeave}>
-          <div style={{ fontSize: '2.5rem' }}>👤</div>
-          <h3 style={{ margin: 0, fontSize: '1.3rem' }}>Mina sidor</h3>
-          <p style={{ margin: 0, color: 'var(--text-secondary)', lineHeight: '1.5', fontSize: '0.95rem' }}>
-            Full kontroll över ditt konto.<br/><br/>
-            Hantera din profil, notiser, integritet och dina personliga inställningar på ett och samma ställe.
-          </p>
-        </div>
+        {/* Mina sidor (dold i demoläge utan inloggad användare, SE-067) */}
+        {(!isDemoMode || user) && (
+          <div onClick={() => navigateTo('mypages')} style={boxStyle} onMouseEnter={handleMouseEnter} onMouseLeave={handleMouseLeave}>
+            <div style={{ fontSize: '2.5rem' }}>👤</div>
+            <h3 style={{ margin: 0, fontSize: '1.3rem' }}>Mina sidor</h3>
+            <p style={{ margin: 0, color: 'var(--text-secondary)', lineHeight: '1.5', fontSize: '0.95rem' }}>
+              Full kontroll över ditt konto.<br/><br/>
+              Hantera din profil, notiser, integritet och dina personliga inställningar på ett och samma ställe.
+            </p>
+          </div>
+        )}
 
 
       </div>

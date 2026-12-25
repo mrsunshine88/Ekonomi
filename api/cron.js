@@ -1,6 +1,13 @@
 import { createClient } from '@supabase/supabase-js';
 import webpush from 'web-push';
 import { verifyCronSecret } from './_auth.js';
+import {
+  buildReminderPushPayload,
+  chunkItems,
+  filterEligibleReminderHouseholds,
+  getMatchingReminderDays,
+  getReminderTargetMonthId,
+} from './_cronHelpers.js';
 
 export default async function handler(req, res) {
   // Verifiera fail-closed att anropet kommer från Vercel Cron (SE-003)
@@ -15,11 +22,11 @@ export default async function handler(req, res) {
   const vapidPrivateKey = process.env.VAPID_PRIVATE_KEY;
 
   if (!supabaseUrl || !supabaseServiceKey || !vapidPublicKey || !vapidPrivateKey) {
-    return res.status(500).json({ error: "Missing environment variables" });
+    return res.status(500).json({ error: 'Missing environment variables' });
   }
 
   webpush.setVapidDetails(
-    'mailto:support@ekonomiapp.local',
+    'mailto:support@smartekonomi.nu',
     vapidPublicKey,
     vapidPrivateKey
   );
@@ -27,82 +34,103 @@ export default async function handler(req, res) {
   const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
   try {
-    const today = new Date().getDate();
+    const nowDate = new Date();
+    const matchingDays = getMatchingReminderDays(nowDate);
+    const targetMonthId = getReminderTargetMonthId(nowDate);
 
-    const { data: households, error: hhErr } = await supabase
+    // SE-013: Inkludera reminder_day 29-31 på månadens sista dag i kortare månader
+    const { data: rawHouseholds, error: hhErr } = await supabase
       .from('household_settings')
-      .select('*')
-      .eq('reminder_day', today);
+      .select('household_id, reminder_day, enable_management_buttons')
+      .in('reminder_day', matchingDays);
 
     if (hhErr) throw hhErr;
-    if (!households || households.length === 0) {
-      return res.status(200).json({ message: "Inga hushåll att påminna idag." });
+
+    // SE-011: Filtrera bort hushåll med enable_management_buttons === false
+    const households = filterEligibleReminderHouseholds(rawHouseholds);
+    if (households.length === 0) {
+      return res.status(200).json({ message: 'Inga hushåll att påminna idag.', sent: 0 });
     }
 
-    const todayObj = new Date();
-    const currentDay = todayObj.getDate();
-    
-    // Om vi är sent i månaden (>= 20) ska vi kontrollera nästa månad.
-    let targetDate = new Date(todayObj);
-    if (currentDay >= 20) {
-      targetDate.setMonth(targetDate.getMonth() + 1);
-    }
-    const targetMonthId = targetDate.toISOString().slice(0, 7); // Ex: "2026-07"
-    
+    const payload = buildReminderPushPayload();
+    const householdChunks = chunkItems(households, 500);
     let sentCount = 0;
 
-    for (const hh of households) {
-      if (hh.enable_management_buttons === false) continue;
-      
-      const { data: handled } = await supabase
+    for (const chunk of householdChunks) {
+      const hhIds = chunk.map((hh) => hh.household_id);
+
+      // SE-012: Kontrollera { error } på varje fråga — skicka aldrig falska påminnelser vid DB-fel
+      const { data: handled, error: handledErr } = await supabase
         .from('month_handled_payments')
-        .select('is_handled')
-        .eq('household_id', hh.household_id)
+        .select('household_id')
+        .in('household_id', hhIds)
         .eq('month_id', targetMonthId)
-        .eq('is_handled', true)
-        .limit(1);
+        .eq('is_handled', true);
 
-      const isDone = handled && handled.length > 0;
+      if (handledErr) throw handledErr;
 
-      if (!isDone) {
-        const { data: profiles } = await supabase
-          .from('profiles')
-          .select('id')
-          .eq('household_id', hh.household_id);
+      const handledSet = new Set((handled || []).map((h) => h.household_id));
+      const unhandledHhIds = hhIds.filter((id) => !handledSet.has(id));
+      if (unhandledHhIds.length === 0) continue;
 
-        if (profiles) {
-          for (const profile of profiles) {
-            const { data: subs } = await supabase
-              .from('push_subscriptions')
-              .select('id, subscription')
-              .eq('user_id', profile.id);
+      const { data: profiles, error: profilesErr } = await supabase
+        .from('profiles')
+        .select('id')
+        .in('household_id', unhandledHhIds);
 
-            if (subs) {
-              for (const subRow of subs) {
-                try {
-                  const payload = JSON.stringify({
-                    title: 'Dags att fixa ekonomin! 💸',
-                    body: 'Ni har obetalda eller ohanterade gemensamma räkningar för denna månad.',
-                    url: '/'
-                  });
-                  await webpush.sendNotification(subRow.subscription, payload);
-                  sentCount++;
-                } catch (pushErr) {
-                  if (pushErr.statusCode === 410 || pushErr.statusCode === 404) {
-                    await supabase.from('push_subscriptions').delete().eq('id', subRow.id);
-                  }
-                  console.error("Fel vid push:", pushErr);
-                }
+      if (profilesErr) throw profilesErr;
+      if (!profiles || profiles.length === 0) continue;
+
+      const userIds = profiles.map((p) => p.id);
+      const { data: subs, error: subsErr } = await supabase
+        .from('push_subscriptions')
+        .select('id, subscription')
+        .in('user_id', userIds);
+
+      if (subsErr) throw subsErr;
+      if (!subs || subs.length === 0) continue;
+
+      // Begränsad parallell push-leverans i batchar om 25
+      const deadLetterIds = [];
+      for (const subBatch of chunkItems(subs, 25)) {
+        const results = await Promise.allSettled(
+          subBatch.map(async (subRow) => {
+            try {
+              await webpush.sendNotification(subRow.subscription, payload);
+              return { ok: true, deadLetter: false, id: subRow.id };
+            } catch (pushErr) {
+              const statusCode = pushErr && pushErr.statusCode;
+              if (statusCode === 410 || statusCode === 404) {
+                return { ok: false, deadLetter: true, id: subRow.id };
               }
+              console.error('Fel vid push:', pushErr);
+              return { ok: false, deadLetter: false, id: subRow.id };
             }
+          })
+        );
+
+        for (const r of results) {
+          if (r.status === 'fulfilled') {
+            if (r.value.ok) sentCount++;
+            if (r.value.deadLetter) deadLetterIds.push(r.value.id);
           }
+        }
+      }
+
+      if (deadLetterIds.length > 0) {
+        const { error: deleteErr } = await supabase
+          .from('push_subscriptions')
+          .delete()
+          .in('id', deadLetterIds);
+        if (deleteErr) {
+          console.error('Dead-letter cleanup error:', deleteErr);
         }
       }
     }
 
     return res.status(200).json({ success: true, sent: sentCount });
   } catch (error) {
-    console.error(error);
-    return res.status(500).json({ error: error.message });
+    console.error('Cron error:', error);
+    return res.status(500).json({ error: 'Internal server error' });
   }
 }

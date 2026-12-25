@@ -4,10 +4,12 @@ import { useStore } from '../store';
 
 interface Props {
   onClose: () => void;
+  paywallActive?: boolean;
 }
 
-export default function SubscriptionFeaturesModal({ onClose }: Props) {
-  const paywallActive = useStore(s => s.state.paywallActive);
+export default function SubscriptionFeaturesModal({ onClose, paywallActive: paywallActiveProp }: Props) {
+  const storePaywallActive = useStore(s => s.state.paywallActive);
+  const paywallActive = paywallActiveProp ?? storePaywallActive;
 
   useEffect(() => {
     document.body.style.overflow = 'hidden';

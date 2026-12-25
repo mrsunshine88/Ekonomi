@@ -39,14 +39,20 @@ const AnimatedNumber = ({ value }: { value: number }) => {
   useEffect(() => {
     const duration = 1500;
     const startTime = performance.now();
+    let rafId = 0;
     const animate = (time: number) => {
       const elapsed = time - startTime;
       const progress = Math.min(elapsed / duration, 1);
       const ease = progress === 1 ? 1 : 1 - Math.pow(2, -10 * progress);
       setDisplay(Math.floor(value * ease));
-      if (progress < 1) requestAnimationFrame(animate);
+      if (progress < 1) {
+        rafId = requestAnimationFrame(animate);
+      }
     };
-    requestAnimationFrame(animate);
+    rafId = requestAnimationFrame(animate);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
   }, [value]);
   return <>{display.toLocaleString('sv-SE')}</>;
 };

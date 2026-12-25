@@ -18,4 +18,4 @@ Allow: /ai.txt
 User-agent: anthropic-ai
 Allow: /ai.txt
 
-Sitemap: https://smartekonomi.se/sitemap.xml
+Sitemap: https://smartekonomi.nu/sitemap.xml

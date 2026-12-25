@@ -1848,7 +1848,9 @@ export const useStore = create<StoreState>((set, get) => ({
   stopDemo: () => {
     const real = get().realState;
     if (real) {
-      set({ state: real, isDemoMode: false, realState: null });
+      set({ state: real, isDemoMode: false, realState: null, isAuthModalOpen: false });
+    } else {
+      set({ isDemoMode: false, isAuthModalOpen: false });
     }
   },
 

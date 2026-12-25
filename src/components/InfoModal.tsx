@@ -32,9 +32,12 @@ export default function InfoModal({ type, onClose }: InfoModalProps) {
   const [paywallActive, setPaywallActive] = useState(false);
 
   const handleCopy = (text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopied(text);
-    setTimeout(() => setCopied(null), 2000);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      void navigator.clipboard.writeText(text).then(() => {
+        setCopied(text);
+        setTimeout(() => setCopied(null), 2000);
+      }).catch(() => {});
+    }
   };
 
   const faqs = [
@@ -90,28 +93,35 @@ export default function InfoModal({ type, onClose }: InfoModalProps) {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     const fetchContactInfo = async () => {
       setLoading(true);
-      const { data } = await supabase.from('global_settings').select('key, value');
-      if (data) {
-        const info = {
-          company: data.find(d => d.key === 'contact_company')?.value || 'SmartEkonomi AB',
-          orgnr: data.find(d => d.key === 'contact_orgnr')?.value || '-',
-          address: data.find(d => d.key === 'contact_address')?.value || '-',
-          vat: data.find(d => d.key === 'contact_vat')?.value || '-'
-        };
-        setContactInfo(info);
-        setVisibility({
-          company: data.find(d => d.key === 'show_contact_company')?.value !== 'false',
-          orgnr: data.find(d => d.key === 'show_contact_orgnr')?.value !== 'false',
-          address: data.find(d => d.key === 'show_contact_address')?.value !== 'false',
-          vat: data.find(d => d.key === 'show_contact_vat')?.value !== 'false'
-        });
-        setPaywallActive(data.find(d => d.key === 'paywall_active')?.value === 'true');
+      try {
+        const { data } = await supabase.from('global_settings').select('key, value');
+        if (!cancelled && data) {
+          const info = {
+            company: data.find(d => d.key === 'contact_company')?.value || 'SmartEkonomi AB',
+            orgnr: data.find(d => d.key === 'contact_orgnr')?.value || '',
+            address: data.find(d => d.key === 'contact_address')?.value || '',
+            vat: data.find(d => d.key === 'contact_vat')?.value || ''
+          };
+          setContactInfo(info);
+          setVisibility({
+            company: data.find(d => d.key === 'show_contact_company')?.value !== 'false',
+            orgnr: data.find(d => d.key === 'show_contact_orgnr')?.value !== 'false',
+            address: data.find(d => d.key === 'show_contact_address')?.value !== 'false',
+            vat: data.find(d => d.key === 'show_contact_vat')?.value !== 'false'
+          });
+          setPaywallActive(data.find(d => d.key === 'paywall_active')?.value === 'true');
+        }
+      } catch {
+        // Ignorera nätverksfel
+      } finally {
+        if (!cancelled) setLoading(false);
       }
-      setLoading(false);
     };
-    fetchContactInfo();
+    void fetchContactInfo();
+    return () => { cancelled = true; };
   }, []);
 
   const titles = {
@@ -158,7 +168,12 @@ export default function InfoModal({ type, onClose }: InfoModalProps) {
                 <strong style={{ color: '#fff' }}>Ansvarsbegränsning och friskrivning:</strong> SmartEkonomi tillhandahålls som ett hjälpmedel för beräkningar och budgetering. Appen ska ses som ett komplement och inte som finansiell rådgivning. Användaren ansvarar själv för att kontrollera att alla uträkningar och uppgifter stämmer innan ekonomiska beslut fattas. SmartEkonomi eller dess ägare kan inte hållas ansvariga för eventuella ekonomiska förluster, felaktiga beräkningar eller beslut baserade på appens data.
               </p>
               <p>
-                <strong style={{ color: '#fff' }}>Prenumeration & Avgifter:</strong> {paywallActive ? 'Appen kostar 59 kr per månad efter en 14 dagars gratis provperiod. Det finns ingen bindningstid och prenumerationen gäller för hela hushållet.' : 'Appen är helt gratis att använda och har inga prenumerationsavgifter.'}
+                <strong style={{ color: '#fff' }}>Prenumeration & Avgifter:</strong>{' '}
+                {loading
+                  ? 'Laddar prisinformation...'
+                  : paywallActive
+                    ? 'Appen kostar 59 kr per månad efter en 14 dagars gratis provperiod. Det finns ingen bindningstid och prenumerationen gäller för hela hushållet.'
+                    : 'Appen är helt gratis att använda och har inga prenumerationsavgifter.'}
               </p>
               <p>
                 <strong style={{ color: '#fff' }}>Tillämplig lag:</strong> Svensk lag gäller för dessa villkor.
@@ -169,7 +184,7 @@ export default function InfoModal({ type, onClose }: InfoModalProps) {
           {type === 'privacy' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
               <p>
-                <strong style={{ color: '#fff' }}>Personuppgiftsansvarig:</strong> {contactInfo.company}{visibility.orgnr && contactInfo.orgnr ? ` (org.nr ${contactInfo.orgnr})` : ''} är personuppgiftsansvarig för behandlingen av dina uppgifter i appen.
+                <strong style={{ color: '#fff' }}>Personuppgiftsansvarig:</strong> {contactInfo.company}{visibility.orgnr && contactInfo.orgnr && contactInfo.orgnr !== '-' ? ` (org.nr ${contactInfo.orgnr})` : ''} är personuppgiftsansvarig för behandlingen av dina uppgifter i appen.
               </p>
               <p>
                 <strong style={{ color: '#fff' }}>Vilka uppgifter vi samlar in:</strong> Vi samlar enbart in din e-postadress (krävs för inloggning) samt de ekonomiska siffror och texter (såsom räkningar) du frivilligt matar in i systemet.
@@ -334,16 +349,15 @@ export default function InfoModal({ type, onClose }: InfoModalProps) {
                             ▼
                           </span>
                         </button>
-                        <div style={{
-                          maxHeight: isOpen ? '200px' : '0',
-                          overflow: 'hidden',
-                          transition: 'max-height 0.3s ease',
-                          background: 'rgba(0,0,0,0.2)'
-                        }}>
-                          <div style={{ padding: '0 1rem 1rem 1rem', color: 'var(--text-secondary)', whiteSpace: 'pre-line' }}>
-                            {item.a}
+                        {isOpen && (
+                          <div style={{
+                            background: 'rgba(0,0,0,0.2)'
+                          }}>
+                            <div style={{ padding: '0 1rem 1rem 1rem', color: 'var(--text-secondary)', whiteSpace: 'pre-line' }}>
+                              {item.a}
+                            </div>
                           </div>
-                        </div>
+                        )}
                       </div>
                     );
                   })}

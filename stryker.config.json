@@ -6,7 +6,7 @@
   },
   "checkers": [],
   "mutate": [
-    "src/utils/supportHelpers.ts"
+    "api/_cronHelpers.js"
   ],
   "coverageAnalysis": "perTest",
   "timeoutMS": 3000,

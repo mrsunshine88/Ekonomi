@@ -777,7 +777,13 @@ export default function MyPages() {
               <div style={{ padding: '1rem', background: 'rgba(0,0,0,0.5)', borderRadius: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '2rem' }}>
                 <code style={{ color: '#fff', fontSize: '1.1rem', wordBreak: 'break-all', marginRight: '1rem' }}>{householdId}</code>
                 <button 
-                  onClick={() => { navigator.clipboard.writeText(householdId); setMsg('Kopierat till urklipp!'); }}
+                  onClick={() => {
+                    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                      void navigator.clipboard.writeText(householdId)
+                        .then(() => setMsg('Kopierat till urklipp!'))
+                        .catch(() => setMsg('Kunde inte kopiera automatiskt — markera och kopiera koden manuellt.'));
+                    }
+                  }}
                   style={{ background: 'var(--accent-color)', color: '#fff', border: 'none', padding: '0.5rem 1rem', borderRadius: '4px', cursor: 'pointer', whiteSpace: 'nowrap' }}
                 >
                   Kopiera

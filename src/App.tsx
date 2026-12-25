@@ -35,8 +35,6 @@ function App() {
   const isDemoMode = useStore(s => s.isDemoMode);
   const logDemoVisit = useStore(s => s.logDemoVisit);
   const isAuthModalOpen = useStore(s => s.isAuthModalOpen);
-  const openAuthModal = useStore(s => s.openAuthModal);
-  const stopDemo = useStore(s => s.stopDemo);
   const paywallActive = useStore(s => s.state.paywallActive);
   const stripeStatus = useStore(s => s.state.stripeStatus);
 
@@ -69,20 +67,55 @@ function App() {
     const path = window.location.pathname;
     return URL_TO_VIEW[path] || (localStorage.getItem('smartEkonomi_currentView') as ViewType) || 'start';
   });
+  const [showPublicAbout, setShowPublicAbout] = useState<boolean>(() => window.location.pathname === '/om');
+  const isPopStateRef = useRef(false);
+
+  // SE-079: Stöd webbläsarens Bakåt-/Framåt-knappar via popstate
+  useEffect(() => {
+    const handlePopState = () => {
+      const path = window.location.pathname;
+      setShowPublicAbout(path === '/om');
+      const targetView = URL_TO_VIEW[path] || 'start';
+      isPopStateRef.current = true;
+      setCurrentView(targetView);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // SE-086 & SE-067: Obehöriga vyer (/admin, /admin/learning, /support, /mypages i demoläge)
+  // faller rent tillbaka till 'start' med history.replaceState så begränsad URL inte blir kvar
+  const canAccessSupport = Boolean(isChatAgent || user?.email === 'apersson508@gmail.com');
+  const isRestrictedView =
+    ((currentView === 'admin' || currentView === 'admin_learning') && !isAdmin) ||
+    (currentView === 'support' && !canAccessSupport) ||
+    (currentView === 'mypages' && isDemoMode && !user);
+  const canResolveRestriction =
+    !loading && authStatus === 'ready' && ((Boolean(user) && profileLoaded) || isDemoMode);
+  const effectiveView: ViewType = canResolveRestriction && isRestrictedView ? 'start' : currentView;
 
   useEffect(() => {
-    localStorage.setItem('smartEkonomi_currentView', currentView);
-    const newUrl = VIEW_TO_URL[currentView] || '/';
-    if (window.location.pathname !== newUrl) {
+    if (isRestrictedView && !canResolveRestriction) return;
+    localStorage.setItem('smartEkonomi_currentView', effectiveView);
+    const newUrl = VIEW_TO_URL[effectiveView] || '/';
+    if (canResolveRestriction && isRestrictedView) {
+      if (window.location.pathname !== '/') {
+        window.history.replaceState(null, '', '/');
+      }
+    } else if (isPopStateRef.current) {
+      isPopStateRef.current = false;
+    } else if (window.location.pathname !== newUrl) {
       window.history.pushState(null, '', newUrl);
     }
     // Funnel: spåra varje sidvy (ej demo-läge)
     if (!isDemoMode) {
-      trackFunnelEvent('page_view', { view: currentView, path: newUrl });
+      trackFunnelEvent('page_view', { view: effectiveView, path: newUrl });
     } else {
-      logDemoVisit(currentView);
+      logDemoVisit(effectiveView);
     }
-  }, [currentView, isDemoMode, logDemoVisit]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveView, isRestrictedView, canResolveRestriction, isDemoMode, logDemoVisit]);
 
   // Återställ vy när man byter användare, men ignorera den första uppstarten
   const authInitializedRef = useRef(false);
@@ -160,8 +193,8 @@ function App() {
           session_id: presenceSessionId,
           user_id: user.id,
           role: isAdmin ? 'admin' : 'user',
-          page: VIEW_TO_URL[currentView as keyof typeof VIEW_TO_URL] || '/',
-          page_label: VIEW_LABELS[currentView] || currentView,
+          page: VIEW_TO_URL[effectiveView as keyof typeof VIEW_TO_URL] || '/',
+          page_label: VIEW_LABELS[effectiveView] || effectiveView,
           page_entered_at: new Date().toISOString(),
         });
       }
@@ -195,7 +228,7 @@ function App() {
       });
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentView, isDemoMode, user?.id, isAdmin, authStatus]);
+  }, [effectiveView, isDemoMode, user?.id, isAdmin, authStatus]);
   // ────────────────────────────────────────────────────────────────────────
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -304,8 +337,18 @@ function App() {
     return <UpdatePassword />;
   }
 
-  // 1. HARD GATE: LoginScreen for unauthenticated users
+  // 1. HARD GATE: LoginScreen for unauthenticated users (men tillåt publika /om, SE-087)
   if (!user && !isDemoMode) {
+    if (showPublicAbout) {
+      return (
+        <AboutView
+          onBack={() => {
+            window.history.pushState(null, '', '/');
+            setShowPublicAbout(false);
+          }}
+        />
+      );
+    }
     return (
       <div style={{ minHeight: '100vh', padding: 0, width: '100%' }}>
         <Toaster position="top-center" toastOptions={{ style: { background: '#333', color: '#fff', borderRadius: '8px' } }} />
@@ -399,12 +442,12 @@ function App() {
   const navButtonStyles = (view: string) => ({
     padding: '0.8rem 1.2rem',
     fontSize: '1rem',
-    background: currentView === view ? 'var(--accent-gradient)' : 'transparent',
-    color: currentView === view ? 'white' : 'var(--text-secondary)',
+    background: effectiveView === view ? 'var(--accent-gradient)' : 'transparent',
+    color: effectiveView === view ? 'white' : 'var(--text-secondary)',
     border: 'none',
     borderRadius: '8px',
     cursor: 'pointer',
-    fontWeight: currentView === view ? 'bold' as const : 'normal' as const,
+    fontWeight: effectiveView === view ? 'bold' as const : 'normal' as const,
     transition: 'all 0.2s',
     textAlign: 'left' as const,
     width: '100%'
@@ -445,39 +488,16 @@ function App() {
           )}
         </nav>
 
-        {/* Utloggning/Inloggning i botten */}
+        {/* Utloggning i botten (SE-089: ouppnåelig utloggad knapp borttagen) */}
         <div style={{ marginTop: 'auto', paddingTop: '1rem', borderTop: '1px solid var(--border-color)' }}>
-          {user ? (
+          {user && (
             <button 
               onClick={() => supabase.auth.signOut()} 
               style={{ width: '100%', padding: '0.8rem', fontSize: '1rem', background: 'transparent', color: '#f43f5e', border: '1px solid #f43f5e', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', transition: 'all 0.2s' }}
             >
               🚪 Logga ut
             </button>
-          ) : !isDemoMode ? (
-            <div style={{ textAlign: 'center' }}>
-              <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginBottom: '0.5rem' }}>Skapa ett konto och spar tid och pengar</p>
-              <button 
-                onClick={() => {
-                  if (isDemoMode) {
-                    stopDemo();
-                  } else {
-                    openAuthModal();
-                  }
-                }} 
-                style={{ 
-                  width: '100%', padding: '0.8rem', fontSize: '1rem', 
-                  background: 'var(--accent-gradient)', color: '#fff', 
-                  border: 'none', borderRadius: '8px', cursor: 'pointer', 
-                  fontWeight: 'bold', transition: 'transform 0.2s, box-shadow 0.2s',
-                  boxShadow: '0 4px 15px rgba(99, 102, 241, 0.4)',
-                  animation: 'pulse 2s infinite'
-                }}
-              >
-                Logga in
-              </button>
-            </div>
-          ) : null}
+          )}
         </div>
       </aside>
 
@@ -503,52 +523,29 @@ function App() {
             <>
               <div className="mobile-menu-backdrop" onClick={() => setMobileMenuOpen(false)} />
               <div className="mobile-menu-dropdown">
-                <button onClick={() => navigateTo('start')} className={`mobile-menu-item ${currentView === 'start' ? 'active' : ''}`}>🏠 Startsida</button>
-                <button onClick={() => navigateTo('month')} className={`mobile-menu-item ${currentView === 'month' ? 'active' : ''}`}>📅 Gemensam</button>
-                <button onClick={() => navigateTo('stats')} className={`mobile-menu-item ${currentView === 'stats' ? 'active' : ''}`}>📊 Statistik</button>
-                <button onClick={() => navigateTo('privat')} className={`mobile-menu-item ${currentView === 'privat' ? 'active' : ''}`}>🔒 Privat</button>
-                <button onClick={() => navigateTo('manage')} className={`mobile-menu-item ${currentView === 'manage' ? 'active' : ''}`}>⚙️ Inställningar</button>
+                <button onClick={() => navigateTo('start')} className={`mobile-menu-item ${effectiveView === 'start' ? 'active' : ''}`}>🏠 Startsida</button>
+                <button onClick={() => navigateTo('month')} className={`mobile-menu-item ${effectiveView === 'month' ? 'active' : ''}`}>📅 Gemensam</button>
+                <button onClick={() => navigateTo('stats')} className={`mobile-menu-item ${effectiveView === 'stats' ? 'active' : ''}`}>📊 Statistik</button>
+                <button onClick={() => navigateTo('privat')} className={`mobile-menu-item ${effectiveView === 'privat' ? 'active' : ''}`}>🔒 Privat</button>
+                <button onClick={() => navigateTo('manage')} className={`mobile-menu-item ${effectiveView === 'manage' ? 'active' : ''}`}>⚙️ Inställningar</button>
                 {(!isDemoMode || user) && (
                   <>
-                    <button onClick={() => navigateTo('mypages')} className={`mobile-menu-item ${currentView === 'mypages' ? 'active' : ''}`}>👤 Mina sidor</button>
+                    <button onClick={() => navigateTo('mypages')} className={`mobile-menu-item ${effectiveView === 'mypages' ? 'active' : ''}`}>👤 Mina sidor</button>
                     {(isChatAgent || user?.email === 'apersson508@gmail.com') && (
-                      <button onClick={() => navigateTo('support')} className={`mobile-menu-item ${currentView === 'support' ? 'active' : ''}`}>💬 Kundservice</button>
+                      <button onClick={() => navigateTo('support')} className={`mobile-menu-item ${effectiveView === 'support' ? 'active' : ''}`}>💬 Kundservice</button>
                     )}
                     {isAdmin && (
                       <>
-                        <button onClick={() => navigateTo('admin')} className={`mobile-menu-item ${currentView === 'admin' ? 'active' : ''}`}>👑 Admin</button>
-                        <button onClick={() => navigateTo('admin_learning')} className={`mobile-menu-item ${currentView === 'admin_learning' ? 'active' : ''}`}>🧠 Inlärning</button>
+                        <button onClick={() => navigateTo('admin')} className={`mobile-menu-item ${effectiveView === 'admin' ? 'active' : ''}`}>👑 Admin</button>
+                        <button onClick={() => navigateTo('admin_learning')} className={`mobile-menu-item ${effectiveView === 'admin_learning' ? 'active' : ''}`}>🧠 Inlärning</button>
                       </>
                     )}
                   </>
                 )}
                 <div style={{ height: '1px', background: 'var(--border-color)', margin: '0.5rem 0' }}></div>
-                {user ? (
+                {user && (
                   <button onClick={() => supabase.auth.signOut()} className="mobile-menu-item" style={{ color: '#f43f5e' }}>🚪 Logga ut</button>
-                ) : !isDemoMode ? (
-                  <div style={{ padding: '1rem', textAlign: 'center' }}>
-                    <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginBottom: '0.5rem', margin: '0 0 0.5rem 0' }}>Skapa ett konto och spar tid och pengar</p>
-                    <button 
-                      onClick={() => { 
-                        setMobileMenuOpen(false); 
-                        if (isDemoMode) {
-                          stopDemo();
-                        } else {
-                          openAuthModal(); 
-                        }
-                      }} 
-                      style={{ 
-                        width: '100%', padding: '0.8rem', fontSize: '1rem', 
-                        background: 'var(--accent-gradient)', color: '#fff', 
-                        border: 'none', borderRadius: '8px', cursor: 'pointer', 
-                        fontWeight: 'bold', boxShadow: '0 4px 15px rgba(99, 102, 241, 0.4)',
-                        animation: 'pulse 2s infinite'
-                      }}
-                    >
-                      Logga in
-                    </button>
-                  </div>
-                ) : null}
+                )}
               </div>
             </>
           )}
@@ -557,42 +554,42 @@ function App() {
         <div className="container">
           {/* Old yellow demo banner has been removed */}
 
-          {currentView === 'start' ? (
+          {effectiveView === 'start' || isRestrictedView ? (
             <StartPage navigateTo={navigateTo} />
-          ) : currentView === 'support' && (isChatAgent || user?.email === 'apersson508@gmail.com') ? (
+          ) : effectiveView === 'support' && canAccessSupport ? (
             <div>
               <h2 style={{ marginBottom: '1.5rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>💬 Kundservice</h2>
               <SupportView />
             </div>
-          ) : currentView === 'about' ? (
-            <AboutView />
-          ) : currentView === 'admin' && isAdmin ? (
+          ) : effectiveView === 'about' ? (
+            <AboutView onBack={() => navigateTo('start')} />
+          ) : effectiveView === 'admin' && isAdmin ? (
             <div>
               <button className="back-button" onClick={() => setCurrentView('start')}>← Tillbaka till Startsida</button>
               <AdminDashboard />
             </div>
-          ) : currentView === 'admin_learning' && isAdmin ? (
+          ) : effectiveView === 'admin_learning' && isAdmin ? (
             <div>
               <button className="back-button" onClick={() => setCurrentView('start')}>← Tillbaka till Startsida</button>
               <AdminLearning />
             </div>
-          ) : currentView === 'mypages' ? (
+          ) : effectiveView === 'mypages' && (!isDemoMode || user) ? (
             <div>
               <button className="back-button" onClick={() => setCurrentView('start')}>← Tillbaka till Startsida</button>
               <MyPages />
             </div>
-          ) : currentView === 'manage' ? (
+          ) : effectiveView === 'manage' ? (
             <div>
               <ManageBills />
             </div>
-          ) : currentView === 'stats' ? (
+          ) : effectiveView === 'stats' ? (
             <div>
               <button className="back-button" onClick={() => setCurrentView('start')}>← Tillbaka till Startsida</button>
               <Suspense fallback={<div style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>Laddar statistik...</div>}>
                 <Statistics />
               </Suspense>
             </div>
-          ) : currentView === 'privat' ? (
+          ) : effectiveView === 'privat' ? (
             <>
               <div className="month-selector">
                 <button onClick={() => changeMonth(-1)}>← Föregående</button>
@@ -631,7 +628,7 @@ function App() {
         </div>
       </main>
 
-      {currentView !== 'support' && <ChatBubble />}
+      {effectiveView !== 'support' && <ChatBubble />}
     </div>
     </>
   );

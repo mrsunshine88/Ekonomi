@@ -1,10 +1,19 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { supabase } from '../../supabase';
 import { useStore } from '../../store';
 import { trackFunnelEvent } from '../../hooks/useFunnelTracker';
 
 export default function AuthModal() {
   const closeAuthModal = useStore(s => s.closeAuthModal);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
   
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -81,7 +90,7 @@ export default function AuthModal() {
               console.error('Profile creation error:', profileError);
             }
             setSuccessMsg('Konto skapat! Molnsynk aktiverad. Du loggas in...');
-            setTimeout(closeAuthModal, 1500);
+            closeTimerRef.current = setTimeout(closeAuthModal, 1500);
           } else {
             setSuccessMsg(neutralSignupMsg);
           }

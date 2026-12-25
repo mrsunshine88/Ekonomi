@@ -11,13 +11,19 @@ export default function Footer() {
   const [localPaywallActive, setLocalPaywallActive] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
     const fetchPaywall = async () => {
-      const { data } = await supabase.from('global_settings').select('value').eq('key', 'paywall_active').maybeSingle();
-      if (data && data.value === 'true') {
-        setLocalPaywallActive(true);
+      try {
+        const { data } = await supabase.from('global_settings').select('value').eq('key', 'paywall_active').maybeSingle();
+        if (!cancelled) {
+          setLocalPaywallActive(data?.value === 'true');
+        }
+      } catch {
+        // Ignorera nätverksfel i sidfoten
       }
     };
-    fetchPaywall();
+    void fetchPaywall();
+    return () => { cancelled = true; };
   }, []);
 
   const paywallActive = storePaywallActive || localPaywallActive;
@@ -93,11 +99,11 @@ export default function Footer() {
       </footer>
 
       {modalType && modalType !== 'features' && modalType !== 'about' && (
-        <InfoModal type={modalType as any} onClose={() => setModalType(null)} />
+        <InfoModal type={modalType} onClose={() => setModalType(null)} />
       )}
       
       {modalType === 'features' && (
-        <SubscriptionFeaturesModal onClose={() => setModalType(null)} />
+        <SubscriptionFeaturesModal paywallActive={paywallActive} onClose={() => setModalType(null)} />
       )}
 
       {modalType === 'about' && (

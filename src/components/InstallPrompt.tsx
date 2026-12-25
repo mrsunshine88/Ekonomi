@@ -1,54 +1,61 @@
 import { useState, useEffect } from 'react';
 
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+function detectStandalone(): boolean {
+  if (typeof window === 'undefined') return false;
+  const nav = window.navigator as Navigator & { standalone?: boolean };
+  return window.matchMedia('(display-mode: standalone)').matches || nav.standalone === true;
+}
+
+function detectIosDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  const userAgent = window.navigator.userAgent.toLowerCase();
+  const isIpadOS = navigator.maxTouchPoints > 1 && /macintosh/.test(userAgent);
+  return /iphone|ipad|ipod/.test(userAgent) || isIpadOS;
+}
+
 export default function InstallPrompt() {
-  const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
-  const [isIOS, setIsIOS] = useState(false);
-  const [isStandalone, setIsStandalone] = useState(false);
+  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [isIOS] = useState<boolean>(detectIosDevice);
+  const [isStandalone] = useState<boolean>(detectStandalone);
   const [showPrompt, setShowPrompt] = useState(false);
 
   useEffect(() => {
-    // Känn av om appen redan är installerad / körs som standalone
-    const isAppStandalone = window.matchMedia('(display-mode: standalone)').matches || (window.navigator as any).standalone === true;
-    setIsStandalone(isAppStandalone);
-
-    // Känn av om det är en mobil enhet baserat på skärmstorlek och user agent
     const userAgent = window.navigator.userAgent.toLowerCase();
+    const isIpadOS = navigator.maxTouchPoints > 1 && /macintosh/.test(userAgent);
     const isMobileUserAgent = /android|webos|iphone|ipad|ipod|blackberry|iemobile|opera mini/.test(userAgent);
     const isSmallScreen = window.innerWidth <= 820;
-    const isMobile = isMobileUserAgent || isSmallScreen;
+    const isMobile = isMobileUserAgent || isIpadOS || isSmallScreen;
 
-    if (isAppStandalone || !isMobile) return;
+    if (isStandalone || !isMobile) return;
 
-    // Känn av iOS eftersom Apple inte stöder beforeinstallprompt
-    const isIpadOS = navigator.maxTouchPoints > 1 && /macintosh/.test(userAgent);
-    const isIosDevice = /iphone|ipad|ipod/.test(userAgent) || isIpadOS;
-    setIsIOS(isIosDevice);
-
-    // Lyssna på Android/Chrome's inbyggda event
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
-      setDeferredPrompt(e);
-      // Visa vår snygga ruta istället för den inbyggda fula
+      setDeferredPrompt(e as BeforeInstallPromptEvent);
       setShowPrompt(true);
     };
 
     window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
 
-    // Om det är iOS, visa en manuell instruktion efter 2 sekunder
-    if (isIosDevice && !isAppStandalone) {
-      const timer = setTimeout(() => {
+    let iosTimer: ReturnType<typeof setTimeout> | null = null;
+    if (isIOS && !isStandalone) {
+      iosTimer = setTimeout(() => {
         const hasSeenPrompt = localStorage.getItem('hasSeenIOSInstallPrompt');
         if (!hasSeenPrompt) {
           setShowPrompt(true);
         }
       }, 2000);
-      return () => clearTimeout(timer);
     }
 
     return () => {
+      if (iosTimer !== null) clearTimeout(iosTimer);
       window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
     };
-  }, []);
+  }, [isIOS, isStandalone]);
 
   const handleInstallClick = async () => {
     if (deferredPrompt) {

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { supabase } from '../../supabase';
 import { useAuth } from '../../AuthContext';
 import Footer from '../Footer';
@@ -9,8 +9,26 @@ export default function UpdatePassword() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState(false);
+  const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   
   const { setIsRecoveringPassword } = useAuth();
+
+  useEffect(() => {
+    return () => {
+      if (redirectTimerRef.current !== null) {
+        clearTimeout(redirectTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleBackToLogin = () => {
+    if (redirectTimerRef.current !== null) {
+      clearTimeout(redirectTimerRef.current);
+      redirectTimerRef.current = null;
+    }
+    setIsRecoveringPassword(false);
+    void supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+  };
 
   const features = [
     {
@@ -60,7 +78,8 @@ export default function UpdatePassword() {
       if (error) throw error;
       
       setSuccess(true);
-      setTimeout(() => {
+      redirectTimerRef.current = setTimeout(() => {
+        redirectTimerRef.current = null;
         setIsRecoveringPassword(false);
       }, 3000);
     } catch (err: unknown) {
@@ -123,7 +142,7 @@ export default function UpdatePassword() {
             </div>
           ) : (
             <form onSubmit={handleUpdate} className="login-form">
-              {error && <div className="error-message">{error}</div>}
+              {error && <div className="login-alert error">{error}</div>}
               
               <div className="input-group">
                 <label>Nytt lösenord</label>
@@ -148,7 +167,25 @@ export default function UpdatePassword() {
               </div>
 
               <button type="submit" disabled={loading} className="submit-btn" style={{ marginTop: '1rem' }}>
-                {loading ? <span className="spinner-border"></span> : 'Spara nytt lösenord'}
+                {loading ? 'Sparar...' : 'Spara nytt lösenord'}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleBackToLogin}
+                style={{
+                  marginTop: '0.75rem',
+                  background: 'transparent',
+                  border: '1px solid rgba(255,255,255,0.2)',
+                  color: 'var(--text-secondary)',
+                  padding: '0.75rem',
+                  borderRadius: '8px',
+                  cursor: 'pointer',
+                  fontSize: '0.9rem',
+                  width: '100%',
+                }}
+              >
+                ← Tillbaka till inloggning
               </button>
             </form>
           )}

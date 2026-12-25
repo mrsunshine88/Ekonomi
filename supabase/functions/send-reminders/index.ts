@@ -18,6 +18,27 @@ if (vapidPublicKey && vapidPrivateKey) {
 
 const supabase = createClient(supabaseUrl, supabaseServiceKey)
 
+function getReminderTargetMonthId(nowDate: Date): string {
+  const year = nowDate.getUTCFullYear()
+  const monthIndex = nowDate.getUTCMonth()
+  const day = nowDate.getUTCDate()
+  const targetIndex = day >= 20 ? monthIndex + 1 : monthIndex
+  const targetYear = year + Math.floor(targetIndex / 12)
+  const targetMonth = (targetIndex % 12) + 1
+  return `${targetYear}-${String(targetMonth).padStart(2, '0')}`
+}
+
+function getMatchingReminderDays(nowDate: Date): number[] {
+  const year = nowDate.getUTCFullYear()
+  const monthIndex = nowDate.getUTCMonth()
+  const day = nowDate.getUTCDate()
+  const lastDayOfMonth = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate()
+  if (day === lastDayOfMonth) {
+    return Array.from({ length: 31 - day + 1 }, (_, i) => day + i)
+  }
+  return [day]
+}
+
 serve(async (req) => {
   if (req.method !== 'POST') {
     return new Response(JSON.stringify({ error: 'Method Not Allowed' }), {
@@ -42,115 +63,133 @@ serve(async (req) => {
   }
 
   try {
-    const today = new Date().getDate();
+    const nowDate = new Date()
+    const matchingDays = getMatchingReminderDays(nowDate)
+    const targetMonthId = getReminderTargetMonthId(nowDate)
 
-    // 1. Hitta alla hushåll som har påminnelse satt till dagens datum
-    const { data: households, error: hhErr } = await supabase
+    // SE-011 & SE-013: Inkludera enable_management_buttons samt reminder_day 29-31 i kortare månader
+    const { data: rawHouseholds, error: hhErr } = await supabase
       .from('household_settings')
-      .select('household_id, reminder_day')
-      .eq('reminder_day', today);
+      .select('household_id, reminder_day, enable_management_buttons')
+      .in('reminder_day', matchingDays)
 
-    if (hhErr) throw hhErr;
-    if (!households || households.length === 0) {
-      return new Response(JSON.stringify({ message: "Inga hushåll att påminna idag." }), { headers: { "Content-Type": "application/json" } });
+    if (hhErr) throw hhErr
+    const households = (rawHouseholds || []).filter(
+      (hh) => Boolean(hh.household_id) && hh.enable_management_buttons !== false
+    )
+    if (households.length === 0) {
+      return new Response(JSON.stringify({ message: "Inga hushåll att påminna idag.", sent: 0 }), {
+        headers: { "Content-Type": "application/json" },
+      })
     }
 
-    const todayObj = new Date();
-    const currentDay = todayObj.getDate();
-    
-    // Om vi är sent i månaden (>= 20) ska vi kontrollera nästa månad.
-    const targetDate = new Date(todayObj);
-    if (currentDay >= 20) {
-      targetDate.setMonth(targetDate.getMonth() + 1);
-    }
-    const targetMonthId = targetDate.toISOString().slice(0, 7); // Ex: "2026-07"
-    
-    let sentCount = 0;
-    const CHUNK_SIZE = 500;
+    let sentCount = 0
+    const CHUNK_SIZE = 500
 
-    // Helper för chunking av arrayer
     const chunkArray = <T>(arr: T[], size: number): T[][] => {
-      const result = [];
+      const result: T[][] = []
       for (let i = 0; i < arr.length; i += size) {
-        result.push(arr.slice(i, i + size));
+        result.push(arr.slice(i, i + size))
       }
-      return result;
-    };
+      return result
+    }
 
-    const householdChunks = chunkArray(households, CHUNK_SIZE);
+    const householdChunks = chunkArray(households, CHUNK_SIZE)
 
     for (const chunk of householdChunks) {
-      const hhIds = chunk.map(hh => hh.household_id);
+      const hhIds = chunk.map(hh => hh.household_id)
 
-      // 2. Batch-kolla om månaden är låst
-      const { data: handled } = await supabase
+      // SE-012: Kontrollera { error } — skicka aldrig falska påminnelser vid DB-fel
+      const { data: handled, error: handledErr } = await supabase
         .from('month_handled_payments')
         .select('household_id')
         .in('household_id', hhIds)
         .eq('month_id', targetMonthId)
-        .eq('is_handled', true);
+        .eq('is_handled', true)
 
-      const handledSet = new Set((handled || []).map(h => h.household_id));
-      const unhandledHhIds = hhIds.filter(id => !handledSet.has(id));
+      if (handledErr) throw handledErr
 
-      if (unhandledHhIds.length === 0) continue;
+      const handledSet = new Set((handled || []).map(h => h.household_id))
+      const unhandledHhIds = hhIds.filter(id => !handledSet.has(id))
 
-      // 3. Batch-hämta profiler
-      const { data: profiles } = await supabase
+      if (unhandledHhIds.length === 0) continue
+
+      const { data: profiles, error: profilesErr } = await supabase
         .from('profiles')
         .select('id')
-        .in('household_id', unhandledHhIds);
+        .in('household_id', unhandledHhIds)
 
-      if (!profiles || profiles.length === 0) continue;
-      const userIds = profiles.map(p => p.id);
+      if (profilesErr) throw profilesErr
+      if (!profiles || profiles.length === 0) continue
+      const userIds = profiles.map(p => p.id)
 
-      // 4. Batch-hämta push-prenumerationer
-      const { data: subs } = await supabase
+      const { data: subs, error: subsErr } = await supabase
         .from('push_subscriptions')
         .select('id, subscription')
-        .in('user_id', userIds);
+        .in('user_id', userIds)
 
-      if (!subs || subs.length === 0) continue;
+      if (subsErr) throw subsErr
+      if (!subs || subs.length === 0) continue
 
+      // SE-016: Distinkt tag + både toppnivå url och data.url
       const payload = JSON.stringify({
         title: 'Dags att fixa ekonomin! 💸',
         body: 'Ni har obetalda eller ohanterade gemensamma räkningar för denna månad.',
-        url: '/'
-      });
+        icon: '/icon-192x192.png',
+        badge: '/icon-192x192.png',
+        tag: 'bill-reminder',
+        url: '/',
+        data: { url: '/' },
+      })
 
-      // 5. Parallella Push-notiser (Concurrent Chunking)
-      const pushPromises = subs.map(async (subRow) => {
-        try {
-          await webpush.sendNotification(subRow.subscription, payload);
-          return { success: true, id: subRow.id };
-        } catch (pushErr: any) {
-          // Permanenta fel markeras som Dead Letter
-          if (pushErr && (pushErr.statusCode === 410 || pushErr.statusCode === 404)) {
-            return { success: false, deadLetter: true, id: subRow.id };
+      const deadLetterIds: string[] = []
+      for (const subBatch of chunkArray(subs, 25)) {
+        const results = await Promise.allSettled(
+          subBatch.map(async (subRow) => {
+            try {
+              await webpush.sendNotification(subRow.subscription, payload)
+              return { success: true, deadLetter: false, id: subRow.id }
+            } catch (pushErr: unknown) {
+              const statusCode =
+                typeof pushErr === 'object' && pushErr !== null && 'statusCode' in pushErr
+                  ? (pushErr as { statusCode?: number }).statusCode
+                  : undefined
+              if (statusCode === 410 || statusCode === 404) {
+                return { success: false, deadLetter: true, id: subRow.id }
+              }
+              console.error("Fel vid push:", pushErr)
+              return { success: false, deadLetter: false, id: subRow.id }
+            }
+          })
+        )
+
+        for (const res of results) {
+          if (res.status === 'fulfilled') {
+            if (res.value.success) sentCount++
+            if (res.value.deadLetter) deadLetterIds.push(res.value.id)
           }
-          console.error("Fel vid push:", pushErr);
-          return { success: false, deadLetter: false, id: subRow.id };
-        }
-      });
-
-      const results = await Promise.allSettled(pushPromises);
-      
-      const deadLetterIds: string[] = [];
-      for (const res of results) {
-        if (res.status === 'fulfilled') {
-          if (res.value.success) sentCount++;
-          if (res.value.deadLetter) deadLetterIds.push(res.value.id);
         }
       }
 
-      // 6. Dead Letter Cleanup i batch
       if (deadLetterIds.length > 0) {
-        await supabase.from('push_subscriptions').delete().in('id', deadLetterIds);
+        const { error: deleteErr } = await supabase
+          .from('push_subscriptions')
+          .delete()
+          .in('id', deadLetterIds)
+        if (deleteErr) {
+          console.error('Dead-letter cleanup error:', deleteErr)
+        }
       }
     }
 
-    return new Response(JSON.stringify({ success: true, sent: sentCount }), { headers: { "Content-Type": "application/json" } });
+    return new Response(JSON.stringify({ success: true, sent: sentCount }), {
+      headers: { "Content-Type": "application/json" },
+    })
   } catch (error: unknown) {
-    return new Response(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }), { status: 500, headers: { "Content-Type": "application/json" } });
+    console.error('send-reminders error:', error)
+    return new Response(JSON.stringify({ error: 'Internal server error' }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    })
   }
 })

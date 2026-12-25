@@ -5,20 +5,24 @@ import { supabase } from '../supabase';
 export default function DemoBanner() {
   const isDemoMode = useStore(s => s.isDemoMode);
   const stopDemo = useStore(s => s.stopDemo);
-  const openAuthModal = useStore(s => s.openAuthModal);
   const storePaywallActive = useStore(s => s.state.paywallActive);
   const [localPaywallActive, setLocalPaywallActive] = useState(false);
 
   useEffect(() => {
+    if (!isDemoMode) return;
+    let cancelled = false;
     const fetchPaywall = async () => {
-      const { data } = await supabase.from('global_settings').select('value').eq('key', 'paywall_active').maybeSingle();
-      if (data && data.value === 'true') {
-        setLocalPaywallActive(true);
+      try {
+        const { data } = await supabase.from('global_settings').select('value').eq('key', 'paywall_active').maybeSingle();
+        if (!cancelled) {
+          setLocalPaywallActive(data?.value === 'true');
+        }
+      } catch {
+        // Ignorera nätverksfel i demoläge
       }
     };
-    if (isDemoMode) {
-      fetchPaywall();
-    }
+    void fetchPaywall();
+    return () => { cancelled = true; };
   }, [isDemoMode]);
 
   const paywallActive = storePaywallActive || localPaywallActive;
@@ -76,8 +80,12 @@ export default function DemoBanner() {
 
         <button
           onClick={() => {
+            try {
+              localStorage.setItem('smartEkonomi_openRegister', 'true');
+            } catch {
+              // Ignorera om storage är begränsat
+            }
             stopDemo();
-            openAuthModal();
           }}
           style={{
             background: 'var(--accent-gradient)',
