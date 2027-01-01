@@ -1760,13 +1760,13 @@ export default function ManageBills({ readOnly }: Props) {
                         <option value="all">Alla (Pengarna dras direkt från gemensamt konto)</option>
                         {state.accounts.filter(a => a.type === 'person').sort((a, b) => a.name.localeCompare(b.name, 'sv')).map(acc => (
                           <option key={acc.id} value={acc.id}>
-                            Bara {acc.name} (Dras från {acc.name}s egna konto)
+                            Bara {acc.name} (Hela beloppet förs över automatiskt från {acc.name})
                           </option>
                         ))}
                       </select>
                       <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
                         {newBillAutoTransfer === 'all' && 'Ingen behöver föra över denna summa manuellt.'}
-                        {newBillAutoTransfer !== 'all' && `Bara ${state.accounts.find(a => a.id === newBillAutoTransfer)?.name || '?'} slipper föra över sin andel manuellt.`}
+                        {newBillAutoTransfer !== 'all' && `Hela beloppet förs över automatiskt från ${state.accounts.find(a => a.id === newBillAutoTransfer)?.name || '?'} till det gemensamma kontot och räknas bort från personens manuella överföring.`}
                       </div>
                     </div>
                   )}

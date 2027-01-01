@@ -56,10 +56,10 @@ export function calculateMonth(state: AppState, monthId: string): CalculationRes
       }
 
       for (const p of personAccounts) {
-        if (bill.isAutoTransfer === p.id) {
-          continue;
-        }
         transfersToSharedOre[p.id][billAccount.id] += liabilitiesOre[p.id];
+        if (bill.isAutoTransfer === p.id) {
+          transfersToSharedOre[p.id][billAccount.id] -= amountOre;
+        }
       }
     } else {
       balancesOre[billAccount.id] += amountOre;

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import '@testing-library/jest-dom/vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { useStore } from '../store';
 import ManageBills from '../components/ManageBills';
 import { normalizeAutoTransfer } from '../engine/rules';
@@ -32,6 +32,10 @@ vi.mock('../supabase', () => ({
 describe('SE-111 Red-Before-Green: Live DB string "false" in bills.is_auto_transfer', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    cleanup();
   });
 
   it('normalizeAutoTransfer handles non-strings, blank, false/none case-insensitively and trims valid values', () => {
@@ -123,5 +127,36 @@ describe('SE-111 Red-Before-Green: Live DB string "false" in bills.is_auto_trans
     render(<ManageBills />);
     expect(screen.getByText(/Hyra utan autogiro/)).toBeInTheDocument();
     expect(screen.queryByText(/Auto-överföring/)).not.toBeInTheDocument();
+  });
+
+  it('SE-022 UI clarity: ManageBills explains that personal auto-transfer moves the ENTIRE bill amount from that person account', () => {
+    useStore.setState({
+      isDemoMode: true,
+      householdId: 'hh1',
+      activeUserId: 'u1',
+      state: {
+        accounts: [
+          { id: 'acc_shared', name: 'Hus kontot', type: 'shared', transferMethod: 'transfer' },
+          { id: 'acc_helena', name: 'Helenas konto', type: 'person', transferMethod: 'swish' },
+          { id: 'acc_andreas', name: 'Andreas konto', type: 'person', transferMethod: 'swish' }
+        ],
+        bills: [],
+        months: {},
+        privateBills: [],
+        privateMonths: {},
+        incomes: [],
+        householdProfiles: []
+      }
+    });
+
+    render(<ManageBills />);
+    const checkbox = screen.getByRole('checkbox', { name: /Dras via Autogiro/i });
+    fireEvent.click(checkbox);
+
+    const select = screen.getByDisplayValue(/Alla \(Pengarna dras direkt/i);
+    fireEvent.change(select, { target: { value: 'acc_helena' } });
+
+    expect(screen.getByText(/Hela beloppet förs över automatiskt från Helenas konto till det gemensamma kontot och räknas bort från personens manuella överföring/i)).toBeInTheDocument();
+    expect(screen.queryByText(/slipper föra över sin andel manuellt/i)).not.toBeInTheDocument();
   });
 });

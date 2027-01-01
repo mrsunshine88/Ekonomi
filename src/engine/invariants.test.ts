@@ -97,8 +97,8 @@ function isCleanNumber(n: number): boolean {
 }
 
 describe('Property-Based Financial Invariants (fast-check, 500+ households)', () => {
-  it('Invariant 1–3 & 6: Exact öre conservation, zero-sum minimized Swish graph, and zero NaN/Infinity/-0', () => {
-    fc.assert(
+  it('Invariant 1–3 & 6–7: Exact öre conservation, zero-sum minimized Swish graph, cashflow funding & cost share conservation, and zero NaN/Infinity/-0', async () => {
+    await fc.assert(
       fc.property(householdArb, ({ state, personIds }) => {
         const res = calculateMonth(state, '2026-04');
         const sortedPersons = sortByIdAsc(state.accounts.filter(a => a.type === 'person'));
@@ -156,20 +156,90 @@ describe('Property-Based Financial Invariants (fast-check, 500+ households)', ()
           expect(swishNetOre[pid]).toBe(expectedBalanceOre[pid]);
         }
 
-        // 6. All transfers are clean non-negative finite numbers (no NaN, Infinity, -0)
+        // 6. All transfers are clean finite numbers (no NaN, Infinity, -0; negative credit is valid when auto-transfer exceeds cost share)
         for (const pid of personIds) {
           for (const amt of Object.values(res.transfersToShared[pid])) {
             expect(isCleanNumber(amt)).toBe(true);
-            expect(amt).toBeGreaterThanOrEqual(0);
           }
+        }
+
+        // 7. Independent Cashflow Conservation Invariants (exact öre):
+        //    (a) Household shared-account funding: manual transfers + auto-transfers === sum of bills on each shared account
+        //    (b) Per-person total net cost: manual transfers + auto-transfers + direct person bills + swish out - swish in === person's total allocated liabilities
+        const sharedAccountIds = state.accounts.filter(a => a.type === 'shared').map(a => a.id);
+        const personIdSet = new Set(personIds);
+        const sharedBillsTotalOre: Record<string, number> = {};
+        const sharedAutoTotalOre: Record<string, number> = {};
+        for (const sid of sharedAccountIds) {
+          sharedBillsTotalOre[sid] = 0;
+          sharedAutoTotalOre[sid] = 0;
+        }
+
+        const personTotalLiabilityOre: Record<string, number> = {};
+        const personAutoOutflowOre: Record<string, number> = {};
+        const personDirectBillsOre: Record<string, number> = {};
+        for (const pid of personIds) {
+          personTotalLiabilityOre[pid] = 0;
+          personAutoOutflowOre[pid] = 0;
+          personDirectBillsOre[pid] = 0;
+        }
+
+        for (const bill of state.bills) {
+          const acc = accountsById.get(bill.accountId);
+          if (!acc) continue;
+          const amountOre = toOre(state.months['2026-04'].billAmounts[bill.id]);
+          const sharesOre = allocateBillSharesOre(amountOre, bill, sortedPersons, personIncomes, totalHouseholdIncome);
+
+          for (const pid of personIds) {
+            personTotalLiabilityOre[pid] += sharesOre[pid];
+          }
+
+          if (acc.type === 'shared') {
+            sharedBillsTotalOre[acc.id] += amountOre;
+            if (bill.isAutoTransfer === 'all' || bill.isAutoTransfer === 'true') {
+              sharedAutoTotalOre[acc.id] += amountOre;
+              for (const pid of personIds) {
+                personAutoOutflowOre[pid] += sharesOre[pid];
+              }
+            } else if (bill.isAutoTransfer && personIdSet.has(bill.isAutoTransfer)) {
+              sharedAutoTotalOre[acc.id] += amountOre;
+              personAutoOutflowOre[bill.isAutoTransfer] += amountOre;
+            }
+          } else {
+            personDirectBillsOre[acc.id] += amountOre;
+          }
+        }
+
+        // (a) Each shared account receives the exact sum of its bills to the öre
+        for (const sid of sharedAccountIds) {
+          const manualIntoSharedOre = personIds.reduce(
+            (sum, pid) => sum + Math.round(res.transfersToShared[pid][sid] * 100),
+            0
+          );
+          expect(manualIntoSharedOre + sharedAutoTotalOre[sid]).toBe(sharedBillsTotalOre[sid]);
+        }
+
+        // (b) Each person's net cash outflow across all channels equals their exact allocated bill share to the öre
+        for (const pid of personIds) {
+          const manualOutOre = sharedAccountIds.reduce(
+            (sum, sid) => sum + Math.round(res.transfersToShared[pid][sid] * 100),
+            0
+          );
+          // swishNetOre[pid] is (in - out), so (out - in) is -swishNetOre[pid]
+          const totalNetOutflowOre =
+            manualOutOre +
+            personAutoOutflowOre[pid] +
+            personDirectBillsOre[pid] -
+            swishNetOre[pid];
+          expect(totalNetOutflowOre).toBe(personTotalLiabilityOre[pid]);
         }
       }),
       { numRuns: 500 }
     );
   });
 
-  it('Invariant 4: Autogiro mode never alters total personal expense — only manual transfers change', () => {
-    fc.assert(
+  it('Invariant 4: Autogiro mode never alters total personal expense — only manual transfers change', async () => {
+    await fc.assert(
       fc.property(householdArb, ({ state, userIds }) => {
         const manualState: AppState = {
           ...state,
@@ -197,8 +267,8 @@ describe('Property-Based Financial Invariants (fast-check, 500+ households)', ()
     );
   });
 
-  it('Invariant 5: Loan breakdown always satisfies amort >= 0, interest >= 0, fee >= 0 and amort + interest + fee === amount', () => {
-    fc.assert(
+  it('Invariant 5: Loan breakdown always satisfies amort >= 0, interest >= 0, fee >= 0 and amort + interest + fee === amount', async () => {
+    await fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 10000000 }).map(o => o / 100),
         fc.option(fc.integer({ min: -500000, max: 12000000 }).map(o => o / 100), { nil: undefined }),
@@ -219,8 +289,8 @@ describe('Property-Based Financial Invariants (fast-check, 500+ households)', ()
     );
   });
 
-  it('EM-19 Invariant: Output is strictly invariant under any permutation of accounts array', () => {
-    fc.assert(
+  it('EM-19 Invariant: Output is strictly invariant under any permutation of accounts array', async () => {
+    await fc.assert(
       fc.property(householdArb, ({ state, shuffleSeed }) => {
         const rotated = [
           ...state.accounts.slice(shuffleSeed % state.accounts.length),

@@ -425,4 +425,86 @@ describe('Stage 4 snapshots.ts — immutable lock snapshots & lifecycle (SE-107,
     expect(isLegacyLockedPrivateMonth({ lockedByUser: { user_anna: true } }, 'user_anna', true)).toBe(false);
     expect(isLegacyLockedPrivateMonth({ lockedByUser: { user_anna: true } }, 'user_anna', false)).toBe(true);
   });
+
+  it('SE-022 Locked-Month History: preserves frozen snapshot while locked, then recalculates and re-locks accurately on unlock + re-lock', () => {
+    const baseState = createBaseFixture({
+      accounts: [
+        { id: 'acc_hus', name: 'Hus kontot', type: 'shared', transferMethod: 'transfer' },
+        { id: 'acc_andreas', name: 'Andreas konto', type: 'person', transferMethod: 'swish' },
+        { id: 'acc_helena', name: 'Helenas konto', type: 'person', transferMethod: 'swish' }
+      ],
+      bills: [
+        { id: 'b_aff', name: 'Affärsverken', accountId: 'acc_hus', splitType: 'equal', interval: 'odd', defaultAmount: 0, warnIfZero: false },
+        { id: 'b_bah', name: 'Bahnof', accountId: 'acc_hus', splitType: 'equal', interval: 'all', defaultAmount: 419, warnIfZero: false },
+        { id: 'b_bok_a', name: 'Bokvar (A)', accountId: 'acc_hus', splitType: 'equal', interval: 'all', defaultAmount: 48, warnIfZero: false, isAutoTransfer: 'acc_andreas' },
+        { id: 'b_bok_h', name: 'Bokvar (H)', accountId: 'acc_hus', splitType: 'equal', interval: 'all', defaultAmount: 48, warnIfZero: false, isAutoTransfer: 'acc_helena' },
+        { id: 'b_eon', name: 'Eon', accountId: 'acc_hus', splitType: 'equal', interval: 'all', defaultAmount: 0, warnIfZero: false },
+        { id: 'b_lfh', name: 'LF hem', accountId: 'acc_hus', splitType: 'equal', interval: 'all', defaultAmount: 421, warnIfZero: false, isAutoTransfer: 'acc_helena' },
+        { id: 'b_lfp', name: 'LF hypotek', accountId: 'acc_hus', splitType: 'equal', interval: 'all', defaultAmount: 0, warnIfZero: false },
+        { id: 'b_th', name: 'Trygghansa', accountId: 'acc_hus', splitType: 'equal', interval: 'all', defaultAmount: 570, warnIfZero: false, isAutoTransfer: 'acc_helena' }
+      ],
+      months: {
+        '2027-01': {
+          monthId: '2027-01',
+          billAmounts: { b_aff: 644, b_bah: 679, b_eon: 6614, b_lfp: 2821 },
+          handledPayments: { top_total_lock: true },
+          // Simulerar historisk snapshot låst före fixen (får inte skrivas över automatiskt så länge månaden är låst)
+          lockSnapshot: {
+            version: 1,
+            monthId: '2027-01',
+            capturedAt: '2026-12-26T16:13:19.291Z',
+            billAmounts: { b_aff: 644, b_bah: 679, b_bok_a: 48, b_bok_h: 48, b_eon: 6614, b_lfh: 421, b_lfp: 2821, b_th: 570 },
+            calculation: {
+              transfersToShared: {
+                acc_helena: { acc_hus: 5403 },
+                acc_andreas: { acc_hus: 5898.5 }
+              },
+              swishes: []
+            },
+            totalShared: 11845,
+            personSummaries: {}
+          }
+        }
+      }
+    });
+
+    // 1. Medan månaden är låst med snapshot bevaras den frusna historiken oförändrad
+    const lockedRes = resolveSharedMonthCalculation(baseState, '2027-01');
+    expect(lockedRes.transfersToShared.acc_helena.acc_hus).toBe(5403);
+    expect(lockedRes.transfersToShared.acc_andreas.acc_hus).toBe(5898.5);
+
+    // 2. Vid upplåsning (handledPayments rensas & lockSnapshot tas bort) räknar motorn live med korrigerad regel
+    const unlockedState: AppState = {
+      ...baseState,
+      months: {
+        '2027-01': {
+          ...baseState.months['2027-01'],
+          handledPayments: {},
+          lockSnapshot: undefined
+        }
+      }
+    };
+    const unlockedRes = resolveSharedMonthCalculation(unlockedState, '2027-01');
+    expect(unlockedRes.transfersToShared.acc_helena.acc_hus).toBe(4883.5);
+    expect(unlockedRes.transfersToShared.acc_andreas.acc_hus).toBe(5874.5);
+
+    // 3. Vid omlåsning skapas ny oföränderlig snapshot med de korrekta beloppen
+    const newSnapshot = createSharedMonthSnapshot(unlockedState, '2027-01');
+    expect(newSnapshot.calculation.transfersToShared.acc_helena.acc_hus).toBe(4883.5);
+    expect(newSnapshot.calculation.transfersToShared.acc_andreas.acc_hus).toBe(5874.5);
+
+    const relockedState: AppState = {
+      ...unlockedState,
+      months: {
+        '2027-01': {
+          ...unlockedState.months['2027-01'],
+          handledPayments: { top_total_lock: true },
+          lockSnapshot: newSnapshot
+        }
+      }
+    };
+    const relockedRes = resolveSharedMonthCalculation(relockedState, '2027-01');
+    expect(relockedRes.transfersToShared.acc_helena.acc_hus).toBe(4883.5);
+    expect(relockedRes.transfersToShared.acc_andreas.acc_hus).toBe(5874.5);
+  });
 });

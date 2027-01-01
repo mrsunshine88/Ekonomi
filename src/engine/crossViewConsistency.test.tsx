@@ -134,9 +134,9 @@ describe('Cross-View & Excel Independent Consistency (EM-26, SE-020, SE-027, SE-
     expect(screen.getByText(/Eriks konto \(40%\)/)).toBeInTheDocument();
     mv.unmount();
 
-    // 2. Summary -> Anna 7 750 kr, Erik 6 350 kr, Swish Anna -> Erik 50 kr, archived Gammal TV does NOT block completion
+    // 2. Summary -> Anna 7 150 kr (6000 + 600 - 1200 auto + 1750), Erik 6 350 kr, Swish Anna -> Erik 50 kr, archived Gammal TV does NOT block completion
     const sm = render(<Summary currentMonth="2026-04" />);
-    expect(screen.getByText(/7\s?750 kr/)).toBeInTheDocument();
+    expect(screen.getByText(/7\s?150 kr/)).toBeInTheDocument();
     expect(screen.getByText(/6\s?350 kr/)).toBeInTheDocument();
     expect(screen.getByText(/Anna för över till Erik/i)).toBeInTheDocument();
     expect(screen.getByText(/^50 kr$/)).toBeInTheDocument();
@@ -204,7 +204,7 @@ describe('Cross-View & Excel Independent Consistency (EM-26, SE-020, SE-027, SE-
         s2Rows.push([row.getCell(1).value, row.getCell(2).value, row.getCell(3).value, row.getCell(4).value]);
       }
     });
-    expect(s2Rows).toContainEqual(['2026-04', 'Annas konto', 'Huskonto', 7750]);
+    expect(s2Rows).toContainEqual(['2026-04', 'Annas konto', 'Huskonto', 7150]);
     expect(s2Rows).toContainEqual(['2026-04', 'Eriks konto', 'Huskonto', 6350]);
     expect(s2Rows).toContainEqual(['2026-04', 'Annas konto', 'Eriks konto', 50]);
 
